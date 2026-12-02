@@ -261,7 +261,19 @@ python3 scripts/aider_bridge.py dispatch \
 | 3 | `ARCHITECT` | >5 non-doc files or complex/AST/concurrency keywords | `deepseek-reasoner` + `flash` editor / `on` (high) | active |
 | 4 | `RESEARCH` | No editable files with research intent, or no `--test-cmd` | DeepSeek `search` API | n/a |
 
-Flags: `--tier {auto,patch,surgical,architect,research}`, `--model`, `--editor-model`, `--architect`, `--thinking {auto,on,off}`, `--reasoning-effort {low,high,max}`, `--map-tokens`, `--lint-cmd`, `--test-cmd`, `--dry-run`, `--worktree`, `--no-auto-merge`, `-v/--verbose`, `--plan-align`, `--message-file <path>`, `--restore` (resumes a session on dispatch), `--auto-scope` (auto-run `scope` when `--files` is omitted), `--count`, `--need-content`, `--json` (Tier 4 research).
+Flags: `--mode {auto,max-delegate,medium,detailed,research}`, `--tier {auto,patch,surgical,architect,research}`, `--model`, `--editor-model`, `--architect`, `--thinking {auto,on,off}`, `--reasoning-effort {low,high,max}`, `--map-tokens`, `--lint-cmd`, `--test-cmd`, `--dry-run`, `--worktree`, `--no-auto-merge`, `-v/--verbose`, `--plan-align`, `--message-file <path>`, `--restore` (resumes a session on dispatch), `--auto-scope` (auto-run `scope` when `--files` is omitted), `--count`, `--need-content`, `--json` (Tier 4 research).
+
+#### Delegation Modes (`--mode`)
+
+| Mode | Intent | Behavior |
+| :--- | :--- | :--- |
+| `auto` (default) | Backward-compatible | Tier auto-routing via `classify_task` (+ optional `--auto-scope`). |
+| `detailed` | Mechanical/exact edits | Disables `--auto-scope`, requires `--files` (exit `2` pre-flight if omitted); forces `deepseek-flash` / `thinking: off` / `map_tokens: 0` / `architect: False` / `plan_align: False` unless overridden. |
+| `medium` | Balanced/guided | Auto-runs `scope` (`map_tokens=1024`) when `--files` omitted (`map_tokens=512`, else `0`); `deepseek-flash` / `thinking: auto` / `reasoning_effort: low`; `architect` only for `>5` files or `--tier architect`; wires `--test-cmd` / `suggested_test_cmd`. |
+| `max-delegate` | Autonomous | Auto-runs `scope` (`map_tokens=1536`) when `--files` omitted, enforces `map_tokens >= 512`; `classify_task` (`architect` + `reasoner`/`flash` editor for `>5` files or keywords, else `surgical`); wires `suggested_test_cmd`; `plan_align=False` unless flagged. |
+| `research` | Read-only analysis/lookup | Routes to `run_search` when no local `--files`/`--read-files`/`--auto-scope`, or read-only `run_scope` (zero disk mutations) when local scope is requested. |
+
+Resolution order: **mode defaults → `classify_task` (respecting `--tier`) → explicit CLI overrides**. `--dry-run` prints `Mode: <mode>`.
 
 #### 2-Route Smart Pre-Task Repo Inspection Gateway
 
@@ -299,7 +311,8 @@ python3 scripts/aider_bridge.py dispatch \
 | **Context** | `--files` / `--read-files` | `turn`, `dispatch` | `--files` are editable targets; `--read-files` open read-only via `--read` (preflight fails exit `14` if missing). | Always scope strictly to explicit paths; protect interfaces/schemas/specs with `--read-files`. |
 | **Context** | `--message-file <path>` | `turn`, `dispatch` | UTF-8 file containing the task message as an alternative to `--message`; avoids shell backtick/escaping mangling. | Use for long contracts or messages containing backticks/quotes/`$`. |
 | **Context** | `--map-tokens <N>` | `turn`, `dispatch` | Sets Aider `--map-tokens` repo-map budget (Tier 1/4: `0`; Tier 2: `0` when `--files` is explicit, `512` for Tier 3 or `--auto-scope`). | Keep `0` for isolated single-file edits; `512`+ only when cross-file symbol awareness is needed. |
-| **Cost Guard** | `--max-context-kb <N>` / `--allow-large-context` | `turn`, `dispatch` | Hard context-budget circuit breaker: deduplicates `--files` + `--read-files` on resolved paths and, if their total size exceeds `N` KB (default `128`), prints `[COST-GUARD]` + `[STATUS] PREFLIGHT_FAILED` and exits `14` before invoking DeepSeek. `--allow-large-context` bypasses. | Leave default for routine work; override only for a deliberate large-context refactor. |
+| **Execution** | `--mode {auto,max-delegate,medium,detailed,research}` | `dispatch` | Selects the delegation profile (see Delegation Modes) before tier classification. | `detailed` for mechanical edits, `medium` for guided work, `max-delegate` for autonomy, `research` for read-only analysis. |
+| **Cost Guard** | `--max-context-kb <N>` / `--allow-large-context` | `turn`, `dispatch`, `reply` | Hard context-budget circuit breaker: deduplicates `--files` + `--read-files` on resolved paths and, if their total size exceeds `N` KB (default `128`), prints `[COST-GUARD]` + `[STATUS] PREFLIGHT_FAILED` and exits `14` before invoking DeepSeek (enforced pre-worktree, so no branch is created). `--allow-large-context` bypasses; `reply --allow-large-context` is honoured, and the opt-in is persisted in `state.json`. | Leave default for routine work; override only for a deliberate large-context refactor. |
 | **Cost Guard** | Dynamic `.aiderignore.ephemeral` data/large-file shield | `turn`, `dispatch`, `scope` | Ignores `docs/data/`, `data/`, `*.csv`, `*.parquet`, `*.json`, `uv.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `web/catalog.json`, plus any unrequested file >100 KB; explicit `--files`/`--read-files` are re-exempted via sorted `!` negations placed after the wildcards. | Always active automatically; pass data/lockfile/JSON files explicitly when DeepSeek must edit them. |
 | **Caching** | `caches_by_default`, `examples_as_sys_msg` | Ephemeral YAML | Automatically written to `.aider.model.settings.<pid>.yml` for all DeepSeek models with `edit_format: diff` (`editor-diff` for editor). | Always active automatically for DeepSeek models to maximize server-side prefix cache hits. |
 | **Search** | `--count`, `--need-content`, `--json` | `search`, `dispatch` (Tier 4) | Configures DeepSeek search results (`1–50`, full page body, raw JSON output). | Research external APIs, PEPs, CVEs, or docs before coding (Tier 4 routes here automatically). |

@@ -257,6 +257,7 @@ def format_search_results(data: dict, need_content: bool = False) -> str:
 
 
 SUPPORTED_TIERS = ("patch", "surgical", "architect", "research")
+SUPPORTED_MODES = ("auto", "max-delegate", "medium", "detailed", "research")
 ARCHITECT_AUTO_EDITOR_MODELS = frozenset({
     "deepseek/deepseek-reasoner",
     "deepseek/deepseek-v4-pro",
@@ -424,12 +425,34 @@ def classify_task(message: str, files: list[str] = None,
     )
 
 
+def _auto_scope_for_dispatch(message: str, cwd: Path, map_tokens: int,
+                             files: list[str], read_files: list[str],
+                             test_cmd: str):
+    """Run scope and merge editable/read files for a dispatch; exit 14 on low confidence."""
+    scope_result = run_scope(message=message, cwd=cwd, map_tokens=map_tokens)
+    if (scope_result or {}).get("confidence") == "low" or not (scope_result or {}).get("editable_files"):
+        print(
+            "[DISPATCHER] Auto-scope returned low confidence (no editable files); "
+            "escalate to Antigravity research subagent."
+        )
+        sys.exit(14)
+    files = list(scope_result["editable_files"])
+    merged_read = list(read_files or [])
+    for rf in (scope_result.get("read_files") or []):
+        if rf not in files and rf not in merged_read:
+            merged_read.append(rf)
+    read_files = merged_read
+    if not test_cmd and scope_result.get("suggested_test_cmd"):
+        test_cmd = scope_result["suggested_test_cmd"]
+    return files, read_files, test_cmd
+
+
 def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
                  read_files: list[str] = None, test_cmd: str = None,
                  lint_cmd: str = None, model: str = None,
                  editor_model: str = None, map_tokens: int = None,
                  architect: bool = False,
-                 tier: str = "auto", thinking: str = "auto",
+                 tier: str = "auto", thinking: str = None,
                  reasoning_effort: str = None, dry_run: bool = False,
                  worktree: bool = False, auto_merge: bool = True,
                  verbose: bool = False, plan_align: bool = False,
@@ -437,7 +460,8 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
                  need_content: bool = False, as_json: bool = False,
                  auto_scope: bool = False,
                  max_context_kb: int = 128,
-                 allow_large_context: bool = False):
+                 allow_large_context: bool = False,
+                 mode: str = "auto"):
     """
     Classify a task into its optimal precision tier and dispatch it to the
     matching model/thinking/edit-format configuration (or DeepSeek search).
@@ -448,28 +472,116 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
         print(f"[ERROR] Security violation: {e}", file=sys.stderr)
         sys.exit(12)
 
-    auto_scoped = bool(auto_scope and not files)
-    if auto_scope and not files:
-        scope_result = run_scope(message=message, cwd=cwd)
-        if (scope_result or {}).get("confidence") == "low" or not (scope_result or {}).get("editable_files"):
+    mode = (mode or "auto").lower()
+    if mode not in SUPPORTED_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; expected one of {SUPPORTED_MODES}.")
+
+    files_explicit = bool(files)
+    auto_scoped = False
+
+    if mode == "detailed":
+        auto_scope = False
+        if not files:
+            print("[MODE:detailed] Error: --files is required in detailed mode.", file=sys.stderr)
+            sys.exit(2)
+    elif mode == "research":
+        if not files and not read_files and not auto_scope:
+            resolved = _resolve_tier_params("research", message=message, files=files, auto_scope=False)
+            resolved["count"] = count
+            resolved["need_content"] = need_content
+            resolved["as_json"] = as_json
             print(
-                "[DISPATCHER] Auto-scope returned low confidence (no editable files); "
-                "escalate to Antigravity research subagent."
+                f"[DISPATCHER] Classified as TIER {resolved['tier_num']}: "
+                f"{resolved['tier_label']} (reason: mode=research search)"
             )
-            sys.exit(14)
-        files = list(scope_result["editable_files"])
-        merged_read = list(read_files or [])
-        for rf in (scope_result.get("read_files") or []):
-            if rf not in files and rf not in merged_read:
-                merged_read.append(rf)
-        read_files = merged_read
-        if not test_cmd and scope_result.get("suggested_test_cmd"):
-            test_cmd = scope_result["suggested_test_cmd"]
+            if dry_run:
+                print("[DISPATCHER] Mode: research")
+                print("[DISPATCHER] Tier key: research")
+                print("[DISPATCHER] Resolved parameters:")
+                for key in ("model", "thinking", "reasoning_effort", "edit_format",
+                            "map_tokens", "architect", "editor_model", "plan_align",
+                            "test_cmd", "lint_cmd", "command", "query",
+                            "count", "need_content", "as_json"):
+                    if key in resolved:
+                        print(f"  {key}: {resolved[key]}")
+                print("[STATUS] DRY_RUN")
+                sys.exit(0)
+            run_search(resolved.get("query") or (message or ""), cwd, count=count,
+                       need_content=need_content, as_json=as_json)
+            return
+        scope_map_tokens = map_tokens if map_tokens is not None else 1536
+        scope_model = model or "deepseek/deepseek-flash"
+        scope_thinking = thinking if thinking is not None else "off"
+        print("[DISPATCHER] Classified as TIER 4: RESEARCH (reason: mode=research local read-only scope)")
+        if dry_run:
+            print("[DISPATCHER] Mode: research")
+            print("[DISPATCHER] Tier key: research")
+            print("[DISPATCHER] Resolved parameters:")
+            print("  command: scope")
+            print(f"  model: {scope_model}")
+            print(f"  thinking: {scope_thinking}")
+            print(f"  map_tokens: {scope_map_tokens}")
+            print(f"  as_json: {as_json}")
+            print("[STATUS] DRY_RUN")
+            sys.exit(0)
+        scope_res = run_scope(message=message, cwd=cwd, map_tokens=scope_map_tokens,
+                              as_json=as_json, model=scope_model, thinking=scope_thinking,
+                              verbose=verbose)
+        if isinstance(scope_res, int) and scope_res != 0:
+            sys.exit(scope_res)
+        return 0
+    elif mode == "medium":
+        if not files:
+            files, read_files, test_cmd = _auto_scope_for_dispatch(
+                message, cwd, 1024, files, read_files, test_cmd
+            )
+            auto_scoped = True
+    elif mode == "max-delegate":
+        if not files:
+            files, read_files, test_cmd = _auto_scope_for_dispatch(
+                message, cwd, 1536, files, read_files, test_cmd
+            )
+            auto_scoped = True
+    else:  # auto
+        auto_scoped = bool(auto_scope and not files)
+        if auto_scope and not files:
+            files, read_files, test_cmd = _auto_scope_for_dispatch(
+                message, cwd, 1536, files, read_files, test_cmd
+            )
 
     tier_name, reasoning, resolved = classify_task(
         message, files=files, read_files=read_files,
         test_cmd=test_cmd, forced_tier=tier, auto_scope=auto_scoped,
     )
+
+    # Apply mode defaults (before explicit CLI overrides)
+    if mode == "detailed":
+        resolved["model"] = "deepseek/deepseek-flash"
+        resolved["thinking"] = "off"
+        resolved["reasoning_effort"] = None
+        resolved["map_tokens"] = 0
+        resolved["architect"] = False
+        resolved["editor_model"] = None
+        resolved["plan_align"] = False
+    elif mode == "medium":
+        is_arch = len(files) > 5 or bool(tier and tier.lower() == "architect")
+        resolved["model"] = "deepseek/deepseek-flash"
+        resolved["thinking"] = "auto"
+        resolved["reasoning_effort"] = "low"
+        resolved["map_tokens"] = 0 if files_explicit else 512
+        resolved["architect"] = bool(is_arch)
+        if not is_arch:
+            resolved["editor_model"] = None
+        resolved["plan_align"] = False
+        resolved["test_cmd"] = test_cmd
+    elif mode == "max-delegate":
+        if (tier or "auto").lower() == "auto" and tier_name != "architect":
+            tier_name = "surgical"
+            resolved = _resolve_tier_params("surgical", test_cmd=test_cmd, message=message, files=files, auto_scope=True)
+        resolved["map_tokens"] = max(int(resolved.get("map_tokens") or 0), 512)
+        resolved["plan_align"] = False
+        if test_cmd is not None:
+            resolved["test_cmd"] = test_cmd
 
     # Explicit CLI overrides win over tier defaults
     if model:
@@ -492,12 +604,14 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
         resolved["lint_cmd"] = lint_cmd
     else:
         resolved.setdefault("lint_cmd", None)
-    if thinking and thinking != "auto":
+    if thinking is not None:
         resolved["thinking"] = thinking
     if reasoning_effort:
         resolved["reasoning_effort"] = reasoning_effort
     effective_plan_align = plan_align or (bool(resolved.get("plan_align", False)) and not restore)
     resolved["plan_align"] = effective_plan_align
+    if test_cmd is not None:
+        resolved["test_cmd"] = test_cmd
     if tier_name == "research":
         resolved["count"] = count
         resolved["need_content"] = need_content
@@ -509,6 +623,7 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
     )
 
     if dry_run:
+        print(f"[DISPATCHER] Mode: {mode}")
         print(f"[DISPATCHER] Tier key: {tier_name}")
         print("[DISPATCHER] Resolved parameters:")
         for key in ("model", "thinking", "reasoning_effort", "edit_format",
@@ -547,6 +662,7 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
         tier=tier_name,
         max_context_kb=max_context_kb,
         allow_large_context=allow_large_context,
+        mode=mode,
     )
 
 
@@ -1352,6 +1468,8 @@ def discover_read_files(editable_files: list[str], relevant_symbols: list[str], 
                 if scanned >= max_scan_files or added >= max_symbol_files:
                     done = True
                     break
+                if fname.startswith(".aider"):
+                    continue
                 if not fname.endswith(_DISCOVERY_SCAN_EXTS):
                     continue
                 fpath = Path(root) / fname
@@ -1397,6 +1515,7 @@ def run_scope(message: str, cwd: Path, map_tokens: int = 1536, as_json: bool = F
         "uvx", "--from", "aider-chat", "aider",
         "--model", model,
         "--chat-mode", "context",
+        "--chat-history-file", os.devnull, "--input-history-file", os.devnull,
         "--map-tokens", str(map_tokens),
         "--map-multiplier-no-files", "1",
         "--no-auto-commits",
@@ -1864,7 +1983,7 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
              reasoning_effort: str = None, map_tokens: int = 0,
              plan_align: bool = False, session_root: Path = None,
              tier: str = None, max_context_kb: int = 128,
-             allow_large_context: bool = False,
+             allow_large_context: bool = False, mode: str = "auto",
              _is_suppress_retry: bool = False):
     try:
         validate_task_id(task_id)
@@ -1897,28 +2016,6 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
         print("[ERROR] DEEPSEEK_API_KEY not found in project .env file!", file=sys.stderr)
         sys.exit(1)
 
-    if worktree:
-        worktree_path, branch_name = create_task_worktree(task_id, cwd)
-        env_src = cwd / ".env"
-        if env_src.exists() and not _is_git_tracked(worktree_path, ".env"):
-            shutil.copy(env_src, worktree_path / ".env")
-        try:
-            run_turn(task_id, message, files, worktree_path,
-                     read_files=read_files, restore=restore, model=model,
-                     lint_cmd=lint_cmd, test_cmd=test_cmd, dry_run=dry_run,
-                     architect=architect, editor_model=editor_model,
-                     worktree=False, auto_merge=auto_merge, verbose=verbose,
-                     thinking=thinking, reasoning_effort=reasoning_effort,
-                     map_tokens=map_tokens, plan_align=plan_align,
-                     session_root=session_root, tier=tier,
-                     max_context_kb=max_context_kb,
-                     allow_large_context=allow_large_context)
-        except SystemExit as e:
-            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-            _handle_worktree_turn_exit(task_id, worktree_path, branch_name, cwd, auto_merge, code)
-            raise
-    run_preflight_checks(read_files, cwd)
-
     # --- Hard Context Budget Circuit Breaker (COST-GUARD) ---
     requested_paths = []
     seen_requested = set()
@@ -1950,6 +2047,29 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
         )
         print("[STATUS] PREFLIGHT_FAILED")
         sys.exit(14)
+
+    if worktree:
+        worktree_path, branch_name = create_task_worktree(task_id, cwd)
+        env_src = cwd / ".env"
+        if env_src.exists() and not _is_git_tracked(worktree_path, ".env"):
+            shutil.copy(env_src, worktree_path / ".env")
+        try:
+            run_turn(task_id, message, files, worktree_path,
+                     read_files=read_files, restore=restore, model=model,
+                     lint_cmd=lint_cmd, test_cmd=test_cmd, dry_run=dry_run,
+                     architect=architect, editor_model=editor_model,
+                     worktree=False, auto_merge=auto_merge, verbose=verbose,
+                     thinking=thinking, reasoning_effort=reasoning_effort,
+                     map_tokens=map_tokens, plan_align=plan_align,
+                     session_root=session_root, tier=tier,
+                     max_context_kb=max_context_kb,
+                     allow_large_context=allow_large_context,
+                     mode=mode)
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+            _handle_worktree_turn_exit(task_id, worktree_path, branch_name, cwd, auto_merge, code)
+            raise
+    run_preflight_checks(read_files, cwd)
 
     # --- Structured session directory management ---
     session_dir = get_session_dir(task_id, session_root)
@@ -1986,6 +2106,9 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
         state["tier"] = tier
     else:
         state.setdefault("tier", None)
+    state["mode"] = mode
+    state["max_context_kb"] = int(max_context_kb)
+    state["allow_large_context"] = bool(allow_large_context)
     if ".worktrees" in cwd.parts:
         state["worktree"] = True
         state["worktree_path"] = str(cwd)
@@ -2206,6 +2329,7 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
                     session_root=session_root, tier=tier,
                     max_context_kb=max_context_kb,
                     allow_large_context=allow_large_context,
+                    mode=mode,
                     _is_suppress_retry=True,
                 )
                 return
@@ -2321,7 +2445,8 @@ def inspect_session(task_id: str, cwd: Path, as_json: bool = False):
 
 
 def reply_session(task_id: str, answer: str, cwd: Path,
-                  source: str = "architect", approved_option: str = None):
+                  source: str = "architect", approved_option: str = None,
+                  allow_large_context: bool = False):
     """Append architect decision to inbox, then resume the session with --restore."""
     try:
         validate_task_id(task_id)
@@ -2391,6 +2516,10 @@ def reply_session(task_id: str, answer: str, cwd: Path,
     else:
         decision_msg = f"Architect Decision: {answer}. Proceed with implementation."
 
+    stored_max_context_kb = state.get("max_context_kb")
+    max_context_kb = int(stored_max_context_kb) if stored_max_context_kb is not None else 128
+    effective_allow_large = bool(allow_large_context or state.get("allow_large_context", False))
+    mode = state.get("mode") or "auto"
     auto_merge = bool(state.get("auto_merge", True))
     try:
         run_turn(
@@ -2415,6 +2544,9 @@ def reply_session(task_id: str, answer: str, cwd: Path,
             plan_align=False,
             session_root=cwd,
             tier=state.get("tier"),
+            max_context_kb=max_context_kb,
+            allow_large_context=effective_allow_large,
+            mode=mode,
         )
     except SystemExit as e:
         if is_worktree:
@@ -2483,7 +2615,9 @@ def main():
     dispatch_parser.add_argument("--test-cmd", default=None, help="Test command enabling closed-loop TDD")
     dispatch_parser.add_argument("--map-tokens", type=int, default=None, help="Override Aider repo-map token budget")
     dispatch_parser.add_argument("--tier", default="auto", choices=["auto", "patch", "surgical", "architect", "research"], help="Force a tier (default: auto)")
-    dispatch_parser.add_argument("--thinking", default="auto", choices=["auto", "on", "off"], help="Override thinking mode")
+    dispatch_parser.add_argument("--mode", default="auto", choices=list(SUPPORTED_MODES),
+                                 help="Delegation mode: auto, max-delegate, medium, detailed, research (default: auto)")
+    dispatch_parser.add_argument("--thinking", default=None, choices=["auto", "on", "off"], help="Override thinking mode")
     dispatch_parser.add_argument("--reasoning-effort", default=None, choices=["low", "high", "max"], help="Override reasoning effort")
     dispatch_parser.add_argument("--dry-run", action="store_true", help="Print classification + resolved params without executing")
     dispatch_parser.add_argument("--worktree", action="store_true", help="Run inside an isolated git worktree")
@@ -2523,6 +2657,8 @@ def main():
     reply_parser.add_argument("--source", default="architect",
                               choices=["architect", "user", "auto"])
     reply_parser.add_argument("--approved-option", default=None, help="Chosen option key (A/B/…)")
+    reply_parser.add_argument("--allow-large-context", action="store_true",
+                              help="Allow requests whose total context exceeds --max-context-kb")
     reply_parser.add_argument("--cwd", default=".", help="Project working directory")
 
     log_parser = subparsers.add_parser("compact-log", help="Strip ANSI codes and print the tail of a log")
@@ -2577,14 +2713,16 @@ def main():
                      count=args.count, need_content=args.need_content,
                      as_json=args.json, auto_scope=args.auto_scope,
                      max_context_kb=args.max_context_kb,
-                     allow_large_context=args.allow_large_context)
+                     allow_large_context=args.allow_large_context,
+                     mode=args.mode)
     elif args.command == "cleanup":
         cleanup_session(args.task_id, cwd_path)
     elif args.command == "inspect":
         inspect_session(args.task_id, cwd_path, as_json=args.json)
     elif args.command == "reply":
         reply_session(args.task_id, args.answer, cwd_path,
-                      source=args.source, approved_option=args.approved_option)
+                      source=args.source, approved_option=args.approved_option,
+                      allow_large_context=args.allow_large_context)
     elif args.command == "merge-worktree":
         merge_worktree_task(args.task_id, cwd_path)
     elif args.command == "compact-log":
