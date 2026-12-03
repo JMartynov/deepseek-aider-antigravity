@@ -647,6 +647,26 @@ def test_discover_read_files_ignores_aider_dotfiles(tmp_path):
     assert ".aider.chat.history.md" not in read_files
 
 
+def test_discover_read_files_skips_repo_meta_noise(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "engine.py").write_text(
+        "def process_pipeline():\n    return True\n"
+    )
+    meta_files = (
+        "README.md", "AGENTS.md", "TASK_BOARD.md", "CHANGELOG.md",
+        "mkdocs.yml", "action.yml",
+    )
+    for meta in meta_files:
+        (tmp_path / meta).write_text("process_pipeline\n")
+
+    read_files, _matching_tests = aider_bridge.discover_read_files(
+        [], ["process_pipeline"], tmp_path
+    )
+    assert "src/engine.py" in read_files
+    for meta in meta_files:
+        assert meta not in read_files
+
+
 def test_run_scope_passes_devnull_history_files(monkeypatch, tmp_path):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     calls = _mock_aider_subprocess(monkeypatch, stdout="")

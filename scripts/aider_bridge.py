@@ -1301,6 +1301,11 @@ _DISCOVERY_SKIP_DIRS = frozenset({
     ".pytest_cache", ".cache", ".aider-sessions", "artifacts", "passports",
     "advisories", "dist", "build",
 })
+_DISCOVERY_SKIP_FILES = frozenset({
+    "readme.md", "agents.md", "task_board.md", "changelog.md",
+    "mkdocs.yml", "action.yml", "claude.md", "contributing.md",
+    "license", "license.md",
+})
 _DISCOVERY_SCAN_EXTS = (
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java",
     ".c", ".cpp", ".h", ".md", ".toml", ".yaml", ".yml",
@@ -1469,6 +1474,8 @@ def discover_read_files(editable_files: list[str], relevant_symbols: list[str], 
                     done = True
                     break
                 if fname.startswith(".aider"):
+                    continue
+                if fname.lower() in _DISCOVERY_SKIP_FILES:
                     continue
                 if not fname.endswith(_DISCOVERY_SCAN_EXTS):
                     continue
