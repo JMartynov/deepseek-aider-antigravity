@@ -461,7 +461,9 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
                  auto_scope: bool = False,
                  max_context_kb: int = 128,
                  allow_large_context: bool = False,
-                 mode: str = "auto"):
+                 mode: str = "auto",
+                 no_questions: bool = False,
+                 allow_questions: bool = False):
     """
     Classify a task into its optimal precision tier and dispatch it to the
     matching model/thinking/edit-format configuration (or DeepSeek search).
@@ -475,6 +477,11 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
     mode = (mode or "auto").lower()
     if mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported mode {mode!r}; expected one of {SUPPORTED_MODES}.")
+
+    if not cwd.exists() or not cwd.is_dir():
+        print(f"[ERROR] Invalid --cwd '{cwd}': directory does not exist.", file=sys.stderr)
+        print("[STATUS] PREFLIGHT_FAILED")
+        sys.exit(14)
 
     files_explicit = bool(files)
     auto_scoped = False
@@ -617,6 +624,16 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
         resolved["need_content"] = need_content
         resolved["as_json"] = as_json
 
+    if allow_questions:
+        effective_no_questions = False
+    elif no_questions:
+        effective_no_questions = True
+    else:
+        effective_no_questions = (
+            mode in ("medium", "detailed") and bool(resolved.get("test_cmd"))
+        )
+    resolved["no_questions"] = effective_no_questions
+
     print(
         f"[DISPATCHER] Classified as TIER {resolved['tier_num']}: "
         f"{resolved['tier_label']} (reason: {reasoning})"
@@ -632,6 +649,7 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
                     "count", "need_content", "as_json"):
             if key in resolved:
                 print(f"  {key}: {resolved[key]}")
+        print(f"  no_questions: {effective_no_questions}")
         print("[STATUS] DRY_RUN")
         sys.exit(0)
 
@@ -663,6 +681,7 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
         max_context_kb=max_context_kb,
         allow_large_context=allow_large_context,
         mode=mode,
+        no_questions=effective_no_questions,
     )
 
 
@@ -1305,6 +1324,8 @@ _DISCOVERY_SKIP_FILES = frozenset({
     "readme.md", "agents.md", "task_board.md", "changelog.md",
     "mkdocs.yml", "action.yml", "claude.md", "contributing.md",
     "license", "license.md",
+    ".pre-commit-hooks.yaml", "pyproject.toml", "setup.cfg", "setup.py",
+    "tox.ini",
 })
 _DISCOVERY_SCAN_EXTS = (
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java",
@@ -1418,7 +1439,7 @@ def parse_context_output(output: str, cwd: Path) -> dict:
 
 
 def discover_read_files(editable_files: list[str], relevant_symbols: list[str], cwd: Path,
-                        max_scan_files: int = 500, max_symbol_files: int = 10) -> tuple[list[str], list[str]]:
+                        max_scan_files: int = 500, max_symbol_files: int = 4) -> tuple[list[str], list[str]]:
     """Resolve read-only references (matching tests + symbol-bearing files) for a scope."""
     editable_list = list(editable_files or [])
     editable_set = set(editable_list)
@@ -1468,12 +1489,15 @@ def discover_read_files(editable_files: list[str], relevant_symbols: list[str], 
         added = 0
         done = False
         for root, dirnames, filenames in os.walk(str(cwd_resolved)):
-            dirnames[:] = [d for d in dirnames if d not in _DISCOVERY_SKIP_DIRS]
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _DISCOVERY_SKIP_DIRS and not d.startswith(".") and d != "tests"
+            ]
             for fname in filenames:
                 if scanned >= max_scan_files or added >= max_symbol_files:
                     done = True
                     break
-                if fname.startswith(".aider"):
+                if fname.startswith("."):
                     continue
                 if fname.lower() in _DISCOVERY_SKIP_FILES:
                     continue
@@ -1493,6 +1517,8 @@ def discover_read_files(editable_files: list[str], relevant_symbols: list[str], 
                     rel = fpath.resolve().relative_to(cwd_resolved).as_posix()
                 except (ValueError, OSError):
                     continue
+                if "tests" in Path(rel).parts:
+                    continue
                 if rel in editable_set or rel in read_seen:
                     continue
                 read_seen.add(rel)
@@ -1508,6 +1534,10 @@ def run_scope(message: str, cwd: Path, map_tokens: int = 1536, as_json: bool = F
               model: str = "deepseek/deepseek-flash", thinking: str = "off",
               verbose: bool = False) -> dict:
     """Run the Smart Pre-Task Repo Inspection Gateway via Aider --chat-mode context."""
+    if not cwd.exists() or not cwd.is_dir():
+        print(f"[ERROR] Invalid --cwd '{cwd}': directory does not exist.", file=sys.stderr)
+        print("[STATUS] PREFLIGHT_FAILED")
+        sys.exit(14)
     load_project_env(cwd)
     if not os.environ.get("DEEPSEEK_API_KEY"):
         print("[ERROR] DEEPSEEK_API_KEY not found in project .env file!", file=sys.stderr)
@@ -1975,7 +2005,7 @@ def run_preflight_checks(read_files: list[str], cwd: Path):
     missing = [f for f in (read_files or []) if not (cwd / f).exists()]
     if missing:
         for f in missing:
-            print(f"[ERROR] Read-only reference file missing: {f}", file=sys.stderr)
+            print(f"[ERROR] Read-only reference file missing: {f} (relative to --cwd '{cwd}')", file=sys.stderr)
         print("[STATUS] PREFLIGHT_FAILED")
         sys.exit(14)
 
@@ -1991,6 +2021,7 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
              plan_align: bool = False, session_root: Path = None,
              tier: str = None, max_context_kb: int = 128,
              allow_large_context: bool = False, mode: str = "auto",
+             no_questions: bool = False,
              _is_suppress_retry: bool = False):
     try:
         validate_task_id(task_id)
@@ -2007,6 +2038,11 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
         if resolved == cwd_resolved or not resolved.is_relative_to(cwd_resolved):
             print(f"[ERROR] Security violation: path '{f}' is outside project root!", file=sys.stderr)
             sys.exit(12)
+
+    if (not cwd.exists() or not cwd.is_dir()) and ".worktrees" not in cwd.parts:
+        print(f"[ERROR] Invalid --cwd '{cwd}': directory does not exist.", file=sys.stderr)
+        print("[STATUS] PREFLIGHT_FAILED")
+        sys.exit(14)
 
     load_project_env(cwd)
     if session_root != cwd:
@@ -2056,6 +2092,48 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
         sys.exit(14)
 
     if worktree:
+        try:
+            _git_check = subprocess.run(
+                ["git", "rev-parse", "--git-dir"],
+                cwd=cwd, capture_output=True, text=True,
+            )
+            _git_ok = _git_check.returncode == 0
+        except OSError:
+            _git_ok = False
+        if not _git_ok:
+            print(
+                f"[ERROR] --worktree requires --cwd '{cwd}' to be a valid git repository.",
+                file=sys.stderr,
+            )
+            print("[STATUS] PREFLIGHT_FAILED")
+            sys.exit(14)
+
+    for _rf in (read_files or []):
+        if not (cwd / _rf).exists():
+            print(
+                f"[ERROR] Read-only reference file missing: '{_rf}' (relative to --cwd '{cwd}')",
+                file=sys.stderr,
+            )
+            print("[STATUS] PREFLIGHT_FAILED")
+            sys.exit(14)
+
+    for _f in (files or []):
+        _target = cwd / _f
+        if _target.is_dir():
+            print(
+                f"[ERROR] Target path '{_f}' under --cwd '{cwd}' is a directory, not a file.",
+                file=sys.stderr,
+            )
+            print("[STATUS] PREFLIGHT_FAILED")
+            sys.exit(14)
+        if not _target.exists():
+            print(
+                f"[WARN] Target file '{_f}' does not exist under --cwd '{cwd}'; "
+                f"treating as new file creation.",
+                file=sys.stderr,
+            )
+
+    if worktree:
         worktree_path, branch_name = create_task_worktree(task_id, cwd)
         env_src = cwd / ".env"
         if env_src.exists() and not _is_git_tracked(worktree_path, ".env"):
@@ -2071,7 +2149,7 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
                      session_root=session_root, tier=tier,
                      max_context_kb=max_context_kb,
                      allow_large_context=allow_large_context,
-                     mode=mode)
+                     mode=mode, no_questions=no_questions)
         except SystemExit as e:
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
             _handle_worktree_turn_exit(task_id, worktree_path, branch_name, cwd, auto_merge, code)
@@ -2116,6 +2194,7 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
     state["mode"] = mode
     state["max_context_kb"] = int(max_context_kb)
     state["allow_large_context"] = bool(allow_large_context)
+    state["no_questions"] = bool(no_questions)
     if ".worktrees" in cwd.parts:
         state["worktree"] = True
         state["worktree_path"] = str(cwd)
@@ -2145,6 +2224,14 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
         "If any specification, signature, type, or requirement is missing or ambiguous, "
         "DO NOT GUESS and DO NOT modify code. Immediately output 'QUESTION: <your concise question>' and stop."
     )
+    if no_questions and not restore and not plan_align:
+        test_hint = f" and verify against `{test_cmd}`" if test_cmd else ""
+        system_rules = (
+            "IMPORTANT RULES: Be extremely concise. Output only surgical unified diffs. "
+            "Do NOT write conversational filler or explanations. "
+            "NON-INTERACTIVE MODE: Do NOT pause or output 'QUESTION:'. "
+            f"Make reasonable idiomatic choices, implement directly{test_hint}."
+        )
     planning_rules = (
         "STAGE 1: PLANNING ONLY. Do NOT edit or modify any files in this turn. "
         "Analyze the scope of the task, propose architectural options, and surface trade-offs. "
@@ -2337,6 +2424,7 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
                     max_context_kb=max_context_kb,
                     allow_large_context=allow_large_context,
                     mode=mode,
+                    no_questions=no_questions,
                     _is_suppress_retry=True,
                 )
                 return
@@ -2636,6 +2724,10 @@ def main():
                                  help="Restore prior session history when dispatch resumes a session")
     dispatch_parser.add_argument("--auto-scope", action="store_true",
                                  help="Run the Smart Pre-Task Repo Inspection Gateway when --files is omitted")
+    dispatch_parser.add_argument("--no-questions", action="store_true",
+                                 help="Instruct DeepSeek not to pause with QUESTION: and instead implement and verify against the test command")
+    dispatch_parser.add_argument("--allow-questions", action="store_true",
+                                 help="Allow QUESTION: pauses even when mode is medium/detailed with --test-cmd")
     dispatch_parser.add_argument("--count", type=int, default=5, help="Search result count when routed to Tier 4 research (1-50, default 5)")
     dispatch_parser.add_argument("--need-content", action="store_true", help="Include full page content when routed to Tier 4 research")
     dispatch_parser.add_argument("--json", action="store_true", help="Emit raw JSON response when routed to Tier 4 research")
@@ -2721,7 +2813,9 @@ def main():
                      as_json=args.json, auto_scope=args.auto_scope,
                      max_context_kb=args.max_context_kb,
                      allow_large_context=args.allow_large_context,
-                     mode=args.mode)
+                     mode=args.mode,
+                     no_questions=args.no_questions,
+                     allow_questions=args.allow_questions)
     elif args.command == "cleanup":
         cleanup_session(args.task_id, cwd_path)
     elif args.command == "inspect":

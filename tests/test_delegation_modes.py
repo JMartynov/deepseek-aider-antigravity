@@ -678,3 +678,237 @@ def test_run_scope_passes_devnull_history_files(monkeypatch, tmp_path):
     assert cmd[cmd.index("--chat-history-file") + 1] == os.devnull
     assert "--input-history-file" in cmd
     assert cmd[cmd.index("--input-history-file") + 1] == os.devnull
+
+
+# ---------------------------------------------------------------------------
+# 7. Gateway improvements: read-file pruning, no-questions, pre-flight guards
+# ---------------------------------------------------------------------------
+
+def test_discover_read_files_prunes_tests_meta_dotfiles_and_caps(tmp_path):
+    (tmp_path / "src").mkdir()
+    for i in range(6):
+        (tmp_path / "src" / f"mod{i}.py").write_text(
+            "def verify_token():\n    return True\n"
+        )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_x.py").write_text("def verify_token():\n    pass\n")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "tests").mkdir()
+    (tmp_path / "pkg" / "tests" / "helper.py").write_text(
+        "def verify_token():\n    pass\n"
+    )
+    for meta in (
+        ".pre-commit-hooks.yaml", "pyproject.toml", "setup.cfg",
+        "setup.py", "tox.ini",
+    ):
+        (tmp_path / meta).write_text("verify_token\n")
+    (tmp_path / ".hidden.py").write_text("def verify_token():\n    pass\n")
+
+    read_files, _matching = aider_bridge.discover_read_files(
+        [], ["verify_token"], tmp_path
+    )
+
+    assert len(read_files) == 4
+    for rf in read_files:
+        assert "tests" not in Path(rf).parts
+        assert not Path(rf).name.startswith(".")
+        assert Path(rf).name not in {
+            ".pre-commit-hooks.yaml", "pyproject.toml", "setup.cfg",
+            "setup.py", "tox.ini",
+        }
+    assert all(rf.startswith("src/") for rf in read_files)
+
+
+def test_dispatch_no_questions_flag_forwards_true(monkeypatch):
+    captured = {}
+
+    def fake_run_turn(task_id, message, files, cwd, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(aider_bridge, "run_turn", fake_run_turn)
+    _run_main(monkeypatch, [
+        "dispatch", "--task-id", "nq_forward", "--message", "Fix bug",
+        "--files", "app.py", "--mode", "auto", "--no-questions", "--cwd", ".",
+    ])
+    assert captured["no_questions"] is True
+
+
+def test_dispatch_allow_questions_overrides_default(monkeypatch):
+    captured = {}
+
+    def fake_run_turn(task_id, message, files, cwd, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(aider_bridge, "run_turn", fake_run_turn)
+    _run_main(monkeypatch, [
+        "dispatch", "--task-id", "nq_allow", "--message", "Implement",
+        "--files", "app.py", "--mode", "medium", "--test-cmd", "pytest -q",
+        "--allow-questions", "--cwd", ".",
+    ])
+    assert captured["no_questions"] is False
+
+
+@pytest.mark.parametrize("mode_val", ["medium", "detailed"])
+def test_dispatch_default_no_questions_true_with_test_cmd(monkeypatch, mode_val):
+    captured = {}
+
+    def fake_run_turn(task_id, message, files, cwd, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(aider_bridge, "run_turn", fake_run_turn)
+    _run_main(monkeypatch, [
+        "dispatch", "--task-id", "nq_default", "--message", "Implement",
+        "--files", "app.py", "--mode", mode_val, "--test-cmd", "pytest -q",
+        "--cwd", ".",
+    ])
+    assert captured["no_questions"] is True
+
+
+@pytest.mark.parametrize("mode_val", ["medium", "detailed"])
+def test_dispatch_no_test_cmd_keeps_no_questions_false(monkeypatch, mode_val):
+    captured = {}
+
+    def fake_run_turn(task_id, message, files, cwd, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(aider_bridge, "run_turn", fake_run_turn)
+    _run_main(monkeypatch, [
+        "dispatch", "--task-id", "nq_notest", "--message", "Implement",
+        "--files", "app.py", "--mode", mode_val, "--cwd", ".",
+    ])
+    assert captured["no_questions"] is False
+
+
+def test_run_turn_no_questions_injects_non_interactive_directive(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    captured = {}
+
+    def mock_run(cmd, cwd=None, capture_output=True, text=True, env=None):
+        if cmd and cmd[0] == "uvx":
+            captured["cmd"] = list(cmd)
+        return SimpleNamespace(returncode=0, stdout="Applied edit to app.py\n", stderr="")
+
+    monkeypatch.setattr(aider_bridge.subprocess, "run", mock_run)
+    monkeypatch.setattr(aider_bridge, "fetch_account_balance", lambda *a, **k: None)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_turn(
+            "nq_turn", "Implement feature", ["app.py"], tmp_path,
+            test_cmd="pytest -q", no_questions=True,
+        )
+    assert exc.value.code == 0
+    cmd = captured["cmd"]
+    msg = cmd[cmd.index("--message") + 1]
+    assert "NON-INTERACTIVE MODE" in msg
+    assert "Immediately output 'QUESTION:" not in msg
+    assert "verify against `pytest -q`" in msg
+    assert _read_state(tmp_path, "nq_turn")["no_questions"] is True
+
+
+def test_run_turn_no_questions_restore_preserves_prefix_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    sd = tmp_path / ".aider-sessions" / "nq_restore"
+    sd.mkdir(parents=True)
+    (sd / "chat_history.md").write_text("prior turn\n")
+    captured = {}
+
+    def mock_run(cmd, cwd=None, capture_output=True, text=True, env=None):
+        if cmd and cmd[0] == "uvx":
+            captured["cmd"] = list(cmd)
+        return SimpleNamespace(returncode=0, stdout="Applied edit to app.py\n", stderr="")
+
+    monkeypatch.setattr(aider_bridge.subprocess, "run", mock_run)
+    monkeypatch.setattr(aider_bridge, "fetch_account_balance", lambda *a, **k: None)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_turn(
+            "nq_restore", "RESUME ONLY", ["app.py"], tmp_path,
+            test_cmd="pytest -q", no_questions=True, restore=True,
+        )
+    assert exc.value.code == 0
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--message") + 1] == "RESUME ONLY"
+    assert "--restore-chat-history" in cmd
+
+
+def test_preflight_missing_cwd_exits_14_before_worktree(monkeypatch, tmp_path, capsys):
+    missing = tmp_path / "no_such_dir"
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(aider_bridge, "create_task_worktree", _boom)
+
+    def boom_subproc(*a, **k):
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr(aider_bridge.subprocess, "run", boom_subproc)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_turn("miss_cwd", "msg", [], missing)
+    assert exc.value.code == 14
+    out, err = capsys.readouterr()
+    assert "[STATUS] PREFLIGHT_FAILED" in out
+    assert "Invalid --cwd" in err
+    assert str(missing) in err
+
+
+def test_preflight_non_git_cwd_with_worktree_exits_14(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setattr(aider_bridge, "create_task_worktree", _boom)
+
+    def mock_run(cmd, cwd=None, capture_output=True, text=True, env=None):
+        return SimpleNamespace(returncode=128, stdout="", stderr="not a git repo")
+
+    monkeypatch.setattr(aider_bridge.subprocess, "run", mock_run)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_turn("nongit_wt", "msg", [], tmp_path, worktree=True)
+    assert exc.value.code == 14
+    assert not (tmp_path / ".worktrees").exists()
+    err = capsys.readouterr().err
+    assert "--worktree requires" in err
+    assert str(tmp_path) in err
+
+
+def test_preflight_missing_read_file_with_worktree_exits_14(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    aider_bridge.subprocess.run(
+        ["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True
+    )
+    (tmp_path / "app.py").write_text("x = 1\n")
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_turn(
+            "missing_read_wt", "msg", ["app.py"], tmp_path,
+            read_files=["contracts.py"], worktree=True,
+        )
+    assert exc.value.code == 14
+    assert not (tmp_path / ".worktrees").exists()
+    branches = aider_bridge.subprocess.run(
+        ["git", "branch", "--list", "task/missing_read_wt"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert branches.stdout.strip() == ""
+    err = capsys.readouterr().err
+    assert "contracts.py" in err
+    assert str(tmp_path) in err
+
+
+def test_preflight_nonexistent_target_file_warns_and_proceeds(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    captured = {}
+
+    def mock_run(cmd, cwd=None, capture_output=True, text=True, env=None):
+        if cmd and cmd[0] == "uvx":
+            captured["cmd"] = list(cmd)
+        return SimpleNamespace(returncode=0, stdout="Applied edit to new_mod.py\n", stderr="")
+
+    monkeypatch.setattr(aider_bridge.subprocess, "run", mock_run)
+    monkeypatch.setattr(aider_bridge, "fetch_account_balance", lambda *a, **k: None)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_turn("new_file", "Create module", ["new_mod.py"], tmp_path)
+    assert exc.value.code == 0
+    assert "cmd" in captured
+    err = capsys.readouterr().err
+    assert "[WARN] Target file 'new_mod.py' does not exist" in err
