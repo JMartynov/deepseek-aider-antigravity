@@ -67,6 +67,7 @@ A high-efficiency coding sub-agent skill designed for the **Antigravity Lead Arc
   - Pass files to be modified via `--files <file1> <file2>`.
   - Pass reference interfaces, schemas, or docs via `--read-files <ref1> <ref2>`. Aider opens these with `--read`, protecting them from unintended edits.
 - **Git Worktree Isolation (`--worktree`)**: Run turns on dedicated temporary worktrees (`.worktrees/<task-id>`) and branches (`task/<task-id>`). Use `--no-auto-merge` for multi-pass workflows (Pass 1 Impl -> Pass 2 Review/Restore -> Tests -> Merge), followed by explicit `merge-worktree --task-id <task-id>` when verification succeeds.
+- **Post-Turn `--test-cmd` Isolation**: Any `--test-cmd` or manual test suite run inside a worktree must isolate writes (e.g. via `tmp_path`) and must NOT clobber or overwrite worktree files (such as `.agents/` skills/configs) before `merge-worktree` runs.
 - **Atomic Mutex & Auto-Rebase (`with_git_lock`)**: Merging worktrees automatically locks `.git/aider_merge.lock.d`, checks if the base branch advanced during the turn, and auto-rebases before merging to serialize concurrent sub-agents without index collisions or conflicts.
 - **Worktree PYTHONPATH Isolation**: Test suites executed within an isolated worktree should always prepend `PYTHONPATH="${WORKTREE}/src"`; `run_preflight_checks` automatically exports local `src/` to `PYTHONPATH` if present.
 
@@ -122,6 +123,8 @@ Before delegating any implementation or refactoring task to DeepSeek, the lead o
 - **`--architect` / `--editor-model`**: Enables a two-model architect workflow (`--architect`). When using `--model deepseek/deepseek-reasoner --architect` and no `--editor-model` is supplied, the editor model defaults to the cheaper/faster `deepseek/deepseek-flash`; pass `--editor-model <name>` to override. `--editor-model` is also honoured without `--architect`.
 - **`--plan-align`** (opt-in, NOT auto-enabled on Tier 3): Stage 1 planning turn — propose architecture, do NOT edit files, escalate via structured `QUESTION:`; sets `AWAITING_PLAN_APPROVAL`. Planning omits the surgical-diff rule and never fails with `DIFF_APPLY_FAILED` on read-only output.
 - **`--message-file <path>`**: Read the task message from a UTF-8 file instead of `--message` (avoids shell backtick/escaping mangling); honoured by `turn` and `dispatch`.
+- **Out-of-Root `--read-files` Auto-Staging**: Non-sensitive read-only files outside the repo root (e.g., scratch manifests) are automatically copied into `.aider-readonly/<task-id>/` (excluded from git commits) instead of failing with `exit 12`; sensitive paths (`.env*`, SSH keys, `*.pem`/`*.key`) still fail with `exit 12`.
+- **`--no-questions` and `--tail N`**: Both `turn` and `dispatch` support `--no-questions` (non-interactive implementation) and `--tail N` (limits stdout to the last `N` lines while preserving the real exit code, avoiding shell `| tail` exit-code masking).
 
 **Mandatory Delegation Rules for Orchestrator Sub-Agents:**
 1. **NEVER write tests manually in a separate orchestrator turn.** Always pass `--test-cmd "<cmd>"` so Aider runs `--auto-test` itself and self-heals failing assertions inside the same turn (closed-loop TDD). This preserves prefix cache and minimizes token cost.

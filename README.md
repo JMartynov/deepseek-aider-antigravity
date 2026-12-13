@@ -225,7 +225,9 @@ python3 scripts/aider_bridge.py turn \
 ```
 
 - **Exit `5` (`MERGE_BLOCKED`)** — `merge-worktree` was blocked because `state.json` status is `AWAITING_*`; call `reply` first.
+- **Post-turn `--test-cmd` isolation** — any `--test-cmd` or manual test suite run inside a worktree must use isolated temp dirs (e.g. `tmp_path`) and must NOT clobber worktree files (such as `.agents/` skills/configs) before `merge-worktree`.
 - **`--message-file <path>`** — read the task message from a UTF-8 file instead of `--message` (avoids shell backtick/escaping mangling); supported by `turn` and `dispatch`.
+- **`--no-questions` / `--tail N`** — supported by `turn` (as well as `dispatch`); `--tail N` limits stdout to the last `N` lines in Python while preserving the real exit code (never pipe through shell `| tail`).
 
 ### Web Search Delegation
 

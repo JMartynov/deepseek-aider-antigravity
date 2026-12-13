@@ -763,20 +763,97 @@ def _parse_env_value(raw: str) -> str:
     return re.sub(r"\s+#.*$", "", val).strip()
 
 
+def _find_git_toplevel(start: Path) -> Optional[Path]:
+    """Return the nearest ancestor (including start) that contains a .git entry."""
+    try:
+        cur = start.resolve()
+    except OSError:
+        cur = start
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def _project_env_candidates(cwd: Path) -> List[Path]:
+    """Build the ordered, de-duplicated .env fallback chain for a project."""
+    try:
+        cwd_resolved = cwd.resolve()
+    except OSError:
+        cwd_resolved = cwd
+    candidates = []
+    seen = set()
+
+    def _add(p: Path):
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp in seen:
+            return
+        seen.add(rp)
+        candidates.append(p)
+
+    _add(cwd / ".env")
+
+    toplevel = _find_git_toplevel(cwd_resolved)
+    if toplevel is not None:
+        _add(toplevel / ".env")
+        git_marker = toplevel / ".git"
+        if git_marker.is_file():
+            try:
+                marker = git_marker.read_text().strip()
+            except OSError:
+                marker = ""
+            if marker.startswith("gitdir:"):
+                gd_raw = marker.split("gitdir:", 1)[1].strip()
+                gd = Path(gd_raw)
+                if not gd.is_absolute():
+                    gd = (toplevel / gd).resolve()
+                else:
+                    gd = gd.resolve()
+                if gd.parent.name == "worktrees":
+                    _add(gd.parent.parent.parent / ".env")
+
+    parts = cwd_resolved.parts
+    if ".worktrees" in parts:
+        idx = parts.index(".worktrees")
+        _add(Path(*parts[:idx]) / ".env")
+
+    home = Path.home()
+    _add(home / ".config" / "aider-deepseek" / ".env")
+    _add(home / ".config" / ".env")
+    _add(home / ".gemini" / "config" / "skills" / "aider-deepseek" / ".env")
+    _add(home / ".gemini" / ".env")
+
+    return candidates
+
+
 def load_project_env(cwd: Path):
-    """Load environment variables from project .env file (without overwriting existing env)."""
-    env_file = cwd / ".env"
-    if env_file.exists():
-        for line in env_file.read_text().splitlines():
+    """Load environment variables from the .env fallback chain (never overwriting non-empty env)."""
+    for env_file in _project_env_candidates(cwd):
+        if not env_file.exists() or not env_file.is_file():
+            continue
+        try:
+            content = env_file.read_text()
+        except OSError:
+            continue
+        for line in content.splitlines():
             line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                k = re.sub(r"^export\s+", "", k.strip()).strip()
-                if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
-                    continue
-                parsed_v = _parse_env_value(v)
-                if k not in os.environ:
-                    os.environ[k] = parsed_v
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = re.sub(r"^export\s+", "", k.strip()).strip()
+            if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                continue
+            parsed_v = _parse_env_value(v)
+            if not parsed_v.strip():
+                continue
+            if not (os.environ.get(k) or "").strip():
+                os.environ[k] = parsed_v
+
+    if "DEEPSEEK_API_KEY" in os.environ and not (os.environ.get("DEEPSEEK_API_KEY") or "").strip():
+        os.environ.pop("DEEPSEEK_API_KEY", None)
 
 
 def _parse_token_count(raw: str) -> float:
@@ -1865,6 +1942,7 @@ def _handle_worktree_turn_exit(task_id: str, worktree_path: Path, branch_name: s
         if auto_merge:
             merge_and_remove_worktree(task_id, worktree_path, branch_name, cwd)
         else:
+            _commit_worktree_changes_if_dirty(task_id, worktree_path)
             print(f"[WORKTREE] Turn passed. Kept worktree without merging: {worktree_path} (branch {branch_name})")
     elif code == 10:
         print(f"[WORKTREE] Kept for resumption: {worktree_path} (branch {branch_name})")
@@ -2010,6 +2088,38 @@ def run_preflight_checks(read_files: list[str], cwd: Path):
         sys.exit(14)
 
 
+def _is_sensitive_readonly_path(raw_path: Path, resolved: Path) -> bool:
+    """Return True if a read-only reference resolves to a sensitive secret/credential path."""
+    sensitive_names = {
+        "authorized_keys", "known_hosts", ".netrc", ".pypirc",
+        ".npmrc", ".git-credentials",
+    }
+    sensitive_dirs = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
+    sensitive_suffixes = {".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"}
+    id_prefixes = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+    system_roots = ("/etc", "/private/etc", "/root")
+    for p in (raw_path, resolved):
+        if p is None:
+            continue
+        name = p.name.lower()
+        if name == ".env" or name.startswith(".env.") or name.endswith(".env"):
+            return True
+        parts_lower = [part.lower() for part in p.parts]
+        if any(d in parts_lower for d in sensitive_dirs):
+            return True
+        if name in sensitive_names:
+            return True
+        if name.startswith(id_prefixes):
+            return True
+        if p.suffix.lower() in sensitive_suffixes:
+            return True
+        pstr = p.as_posix()
+        for root in system_roots:
+            if pstr == root or pstr.startswith(root + "/"):
+                return True
+    return False
+
+
 def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
              read_files: list[str] = None, restore: bool = False,
              model: str = "deepseek/deepseek-flash", lint_cmd: str = None,
@@ -2031,13 +2141,38 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
 
     session_root = session_root or cwd
 
-    # Path containment validation first (security guard)
+    # Path containment validation (security guard)
     cwd_resolved = cwd.resolve()
-    for f in (files or []) + (read_files or []):
+    for f in (files or []):
         resolved = (cwd / f).resolve()
         if resolved == cwd_resolved or not resolved.is_relative_to(cwd_resolved):
             print(f"[ERROR] Security violation: path '{f}' is outside project root!", file=sys.stderr)
             sys.exit(12)
+
+    normalized_read_files = list(read_files or [])
+    out_of_root_reads = {}
+    for idx, rf in enumerate(normalized_read_files):
+        if not rf:
+            continue
+        resolved = (cwd / rf).resolve()
+        if resolved == cwd_resolved:
+            print(f"[ERROR] Security violation: path '{rf}' is outside project root!", file=sys.stderr)
+            sys.exit(12)
+        if resolved.is_relative_to(cwd_resolved):
+            continue
+        if _is_sensitive_readonly_path(Path(rf), resolved):
+            print(f"[ERROR] Security violation: sensitive read-only path '{rf}' rejected.", file=sys.stderr)
+            sys.exit(12)
+        if not resolved.is_file():
+            print(f"[ERROR] Security violation: path '{rf}' is outside project root!", file=sys.stderr)
+            sys.exit(12)
+        out_of_root_reads[idx] = resolved
+
+    if out_of_root_reads:
+        for idx, resolved in out_of_root_reads.items():
+            normalized_read_files[idx] = str(resolved)
+
+    read_files = normalized_read_files
 
     if (not cwd.exists() or not cwd.is_dir()) and ".worktrees" not in cwd.parts:
         print(f"[ERROR] Invalid --cwd '{cwd}': directory does not exist.", file=sys.stderr)
@@ -2154,6 +2289,19 @@ def run_turn(task_id: str, message: str, files: list[str], cwd: Path,
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
             _handle_worktree_turn_exit(task_id, worktree_path, branch_name, cwd, auto_merge, code)
             raise
+
+    if out_of_root_reads:
+        readonly_dir = cwd / ".aider-readonly" / task_id
+        readonly_dir.mkdir(parents=True, exist_ok=True)
+        for idx, resolved in sorted(out_of_root_reads.items()):
+            dest = readonly_dir / f"{idx:02d}_{resolved.name}"
+            try:
+                shutil.copy2(resolved, dest)
+            except OSError as e:
+                print(f"[ERROR] Failed to stage read-only reference '{resolved}': {e}", file=sys.stderr)
+                sys.exit(12)
+            read_files[idx] = dest.resolve().relative_to(cwd_resolved).as_posix()
+
     run_preflight_checks(read_files, cwd)
 
     # --- Structured session directory management ---
@@ -2484,6 +2632,10 @@ def cleanup_session(task_id: str, cwd: Path):
         print(f"[CLEANUP] Deleted session dir: {session_dir}")
     else:
         print(f"[CLEANUP] No session dir found for task {task_id}.")
+    readonly_dir = cwd / ".aider-readonly" / task_id
+    if readonly_dir.exists():
+        shutil.rmtree(readonly_dir, ignore_errors=True)
+        print(f"[CLEANUP] Deleted read-only staging dir: {readonly_dir}")
     # Legacy compatibility: prior single-file session artifacts
     legacy = cwd / f".aider.session_{task_id}.md"
     if legacy.exists():
@@ -2642,6 +2794,7 @@ def reply_session(task_id: str, answer: str, cwd: Path,
             max_context_kb=max_context_kb,
             allow_large_context=effective_allow_large,
             mode=mode,
+            no_questions=bool(state.get("no_questions", False)),
         )
     except SystemExit as e:
         if is_worktree:
@@ -2695,6 +2848,10 @@ def main():
                              help="Maximum total requested context size in KB before the cost guard trips (default: 128)")
     turn_parser.add_argument("--allow-large-context", action="store_true",
                              help="Allow requests whose total context exceeds --max-context-kb")
+    turn_parser.add_argument("--no-questions", action="store_true",
+                             help="Instruct DeepSeek not to pause with QUESTION: and implement directly")
+    turn_parser.add_argument("--tail", type=int, default=None,
+                             help="Only emit the last N lines of turn output (preserves exit code)")
     turn_parser.add_argument("--cwd", default=".", help="Project working directory")
 
     dispatch_parser = subparsers.add_parser("dispatch", help="Auto-classify and dispatch a task to the optimal tier")
@@ -2735,6 +2892,8 @@ def main():
                                  help="Maximum total requested context size in KB before the cost guard trips (default: 128)")
     dispatch_parser.add_argument("--allow-large-context", action="store_true",
                                  help="Allow requests whose total context exceeds --max-context-kb")
+    dispatch_parser.add_argument("--tail", type=int, default=None,
+                                 help="Only emit the last N lines of output (preserves exit code)")
     dispatch_parser.add_argument("--cwd", default=".", help="Project working directory")
     
     clean_parser = subparsers.add_parser("cleanup", help="Clean up session history file")
@@ -2743,11 +2902,15 @@ def main():
 
     merge_parser = subparsers.add_parser("merge-worktree", help="Merge isolated task worktree branch and clean up worktree")
     merge_parser.add_argument("--task-id", required=True, help="Task identifier whose worktree should be merged")
+    merge_parser.add_argument("--tail", type=int, default=None,
+                              help="Only emit the last N lines of output (preserves exit code)")
     merge_parser.add_argument("--cwd", default=".", help="Project working directory")
 
     inspect_parser = subparsers.add_parser("inspect", help="Show session state + latest outbox question")
     inspect_parser.add_argument("--task-id", required=True)
     inspect_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    inspect_parser.add_argument("--tail", type=int, default=None,
+                                help="Only emit the last N lines of output (preserves exit code)")
     inspect_parser.add_argument("--cwd", default=".", help="Project working directory")
 
     reply_parser = subparsers.add_parser("reply", help="Answer a pending question and resume the session")
@@ -2758,6 +2921,8 @@ def main():
     reply_parser.add_argument("--approved-option", default=None, help="Chosen option key (A/B/…)")
     reply_parser.add_argument("--allow-large-context", action="store_true",
                               help="Allow requests whose total context exceeds --max-context-kb")
+    reply_parser.add_argument("--tail", type=int, default=None,
+                              help="Only emit the last N lines of output (preserves exit code)")
     reply_parser.add_argument("--cwd", default=".", help="Project working directory")
 
     log_parser = subparsers.add_parser("compact-log", help="Strip ANSI codes and print the tail of a log")
@@ -2781,13 +2946,47 @@ def main():
     scope_parser.add_argument("--model", default="deepseek/deepseek-flash", help="Model name (default: deepseek/deepseek-flash)")
     scope_parser.add_argument("--thinking", default="off", choices=["auto", "on", "off"], help="DeepSeek thinking mode")
     scope_parser.add_argument("-v", "--verbose", action="store_true", help="Include full thinking traces in output")
+    scope_parser.add_argument("--tail", type=int, default=None,
+                              help="Only emit the last N lines of output (preserves exit code)")
 
     args = parser.parse_args()
     cwd_path = Path(getattr(args, "cwd", ".")).resolve()
     
+    tail = getattr(args, "tail", None)
+    if tail is not None and tail < 1:
+        parser.error("--tail must be >= 1")
+
+    if tail is None:
+        _dispatch_cli(args, cwd_path, turn_parser, dispatch_parser)
+        return
+
+    import io
+    original_stdout = sys.stdout
+    buffer = io.StringIO()
+    sys.stdout = buffer
+    exit_code = 0
+    try:
+        _dispatch_cli(args, cwd_path, turn_parser, dispatch_parser)
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            exit_code = 1
+        else:
+            exit_code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    finally:
+        sys.stdout = original_stdout
+        lines = buffer.getvalue().splitlines()
+        tail_lines = lines[-tail:]
+        if tail_lines:
+            original_stdout.write("\n".join(tail_lines) + "\n")
+        original_stdout.flush()
+    sys.exit(exit_code)
+
+
+def _dispatch_cli(args, cwd_path: Path, turn_parser, dispatch_parser):
     if args.command == "turn":
         message = _resolve_cli_message(args, cwd_path, turn_parser)
-        run_turn(args.task_id, message, args.files, cwd_path, 
+        run_turn(args.task_id, message, args.files, cwd_path,
                  read_files=args.read_files, restore=args.restore, model=args.model,
                  lint_cmd=args.lint_cmd, test_cmd=args.test_cmd,
                  dry_run=args.dry_run, architect=args.architect,
@@ -2796,7 +2995,8 @@ def main():
                  thinking=args.thinking, reasoning_effort=args.reasoning_effort,
                  map_tokens=args.map_tokens, plan_align=args.plan_align,
                  max_context_kb=args.max_context_kb,
-                 allow_large_context=args.allow_large_context)
+                 allow_large_context=args.allow_large_context,
+                 no_questions=args.no_questions)
     elif args.command == "dispatch":
         message = _resolve_cli_message(args, cwd_path, dispatch_parser)
         run_dispatch(args.task_id, message, args.files, cwd_path,
