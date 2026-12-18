@@ -143,7 +143,7 @@ def test_tier3_architect_all_keywords_and_exact_params(kw):
     assert params == {
         "tier_num": 3,
         "tier_label": "ARCHITECT",
-        "model": "deepseek/deepseek-reasoner",
+        "model": "deepseek/deepseek-v4-pro",
         "thinking": "on",
         "reasoning_effort": "high",
         "edit_format": "diff",
@@ -599,7 +599,7 @@ def test_cli_construction_tier3_stage1_plan_align(monkeypatch):
         assert exc.value.code == 10
 
         cmd, yaml_text = _extract_cmd_and_yaml(calls)
-        assert cmd[cmd.index("--model") + 1] == "deepseek/deepseek-reasoner"
+        assert cmd[cmd.index("--model") + 1] == "deepseek/deepseek-v4-pro"
         assert cmd[cmd.index("--chat-mode") + 1] == "ask"
         assert cmd[cmd.index("--map-tokens") + 1] == "512"
         assert "--reasoning-effort" not in cmd
@@ -613,7 +613,7 @@ def test_cli_construction_tier3_stage1_plan_align(monkeypatch):
         assert "IMPORTANT RULES" not in msg
         assert "Output only surgical unified diffs" not in msg
         assert "STAGE 1: PLANNING ONLY" in msg
-        assert "- name: deepseek/deepseek-reasoner" in yaml_text
+        assert "- name: deepseek/deepseek-v4-pro" in yaml_text
         assert "edit_format: editor-diff" not in yaml_text
 
 
@@ -629,7 +629,7 @@ def test_cli_construction_tier3_stage2_reply_restore(monkeypatch):
             "pending_qid": "q_plan1",
             "files": ["a.py", "b.py"],
             "read_files": [],
-            "model": "deepseek/deepseek-reasoner",
+            "model": "deepseek/deepseek-v4-pro",
             "editor_model": "deepseek/deepseek-flash",
             "architect": True,
             "test_cmd": "pytest tests/ -q",
@@ -657,7 +657,7 @@ def test_cli_construction_tier3_stage2_reply_restore(monkeypatch):
         assert exc.value.code == 0
 
         cmd, yaml_text = _extract_cmd_and_yaml(calls)
-        assert cmd[cmd.index("--model") + 1] == "deepseek/deepseek-reasoner"
+        assert cmd[cmd.index("--model") + 1] == "deepseek/deepseek-v4-pro"
         assert cmd[cmd.index("--edit-format") + 1] == "diff"
         assert "--architect" in cmd
         assert cmd[cmd.index("--editor-model") + 1] == "deepseek/deepseek-flash"

@@ -406,7 +406,7 @@ def test_classify_task_tier3_architect_by_file_count():
     assert tier == "architect"
     assert params["tier_num"] == 3
     assert params["tier_label"] == "ARCHITECT"
-    assert params["model"] == "deepseek/deepseek-reasoner"
+    assert params["model"] == "deepseek/deepseek-v4-pro"
     assert params["thinking"] == "on"
     assert params["reasoning_effort"] == "high"
     assert params["map_tokens"] == 512

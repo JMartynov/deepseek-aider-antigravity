@@ -375,7 +375,7 @@ def test_mode_max_delegate_upgrades_to_architect(monkeypatch, files, message):
     _run_main(monkeypatch, argv)
     kw = captured["kwargs"]
     assert kw["architect"] is True
-    assert kw["model"] == "deepseek/deepseek-reasoner"
+    assert kw["model"] == "deepseek/deepseek-v4-pro"
     assert kw["editor_model"] == "deepseek/deepseek-flash"
     assert kw["thinking"] == "on"
     assert kw["reasoning_effort"] == "high"

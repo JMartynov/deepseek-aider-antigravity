@@ -343,7 +343,7 @@ def _resolve_tier_params(tier: str, test_cmd: str = None, message: str = "",
         return {
             "tier_num": 3,
             "tier_label": "ARCHITECT",
-            "model": "deepseek/deepseek-reasoner",
+            "model": "deepseek/deepseek-v4-pro",
             "thinking": "on",
             "reasoning_effort": "high",
             "edit_format": "diff",

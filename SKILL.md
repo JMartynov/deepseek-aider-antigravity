@@ -120,7 +120,7 @@ Before delegating any implementation or refactoring task to DeepSeek, the lead o
 - **Closed-Loop TDD Delegation Pattern**: Pass `--test-cmd <cmd>` (e.g. `pytest tests/ -q`) so Aider runs `--auto-test --test-cmd <cmd>` after applying edits and feeds failing test output back to DeepSeek to self-heal within the same turn. Combine with `--worktree` and `--no-auto-merge` for isolated multi-pass TDD: implementation → auto-test self-heal → review → explicit `merge-worktree`.
 - **`--test-cmd <cmd>`**: Enables `--auto-test --test-cmd <cmd>` so the sub-agent verifies and repairs failing tests before returning (exit `0` only when tests pass).
 - **`--dry-run`**: Runs Aider in dry-run mode — diffs are proposed but not written to disk, ideal for low-cost plan/spec review.
-- **`--architect` / `--editor-model`**: Enables a two-model architect workflow (`--architect`). When using `--model deepseek/deepseek-reasoner --architect` and no `--editor-model` is supplied, the editor model defaults to the cheaper/faster `deepseek/deepseek-flash`; pass `--editor-model <name>` to override. `--editor-model` is also honoured without `--architect`.
+- **`--architect` / `--editor-model`**: Enables a two-model architect workflow (`--architect`). When using `--model deepseek/deepseek-v4-pro --architect` and no `--editor-model` is supplied, the editor model defaults to the cheaper/faster `deepseek/deepseek-flash`; pass `--editor-model <name>` to override. `--editor-model` is also honoured without `--architect`.
 - **`--plan-align`** (opt-in, NOT auto-enabled on Tier 3): Stage 1 planning turn — propose architecture, do NOT edit files, escalate via structured `QUESTION:`; sets `AWAITING_PLAN_APPROVAL`. Planning omits the surgical-diff rule and never fails with `DIFF_APPLY_FAILED` on read-only output.
 - **`--message-file <path>`**: Read the task message from a UTF-8 file instead of `--message` (avoids shell backtick/escaping mangling); honoured by `turn` and `dispatch`.
 - **Out-of-Root `--read-files` Auto-Staging**: Non-sensitive read-only files outside the repo root (e.g., scratch manifests) are automatically copied into `.aider-readonly/<task-id>/` (excluded from git commits) instead of failing with `exit 12`; sensitive paths (`.env*`, SSH keys, `*.pem`/`*.key`) still fail with `exit 12`.
@@ -129,7 +129,7 @@ Before delegating any implementation or refactoring task to DeepSeek, the lead o
 **Mandatory Delegation Rules for Orchestrator Sub-Agents:**
 1. **NEVER write tests manually in a separate orchestrator turn.** Always pass `--test-cmd "<cmd>"` so Aider runs `--auto-test` itself and self-heals failing assertions inside the same turn (closed-loop TDD). This preserves prefix cache and minimizes token cost.
 2. **NEVER manually re-prompt after a test failure.** Provide the failing test command up front via `--test-cmd`; the sub-agent will iterate internally.
-3. **For complex/multi-file refactors, always use `--architect`** (with `--model deepseek/deepseek-reasoner`) so the plan is authored by the stronger reasoner while surgical diffs are emitted by the cheaper `deepseek/deepseek-flash` editor.
+3. **For complex/multi-file refactors, always use `--architect`** (with `--model deepseek/deepseek-v4-pro`) so the plan is authored by the stronger reasoner while surgical diffs are emitted by the cheaper `deepseek/deepseek-flash` editor.
 4. Combine with `--worktree --no-auto-merge` for isolation: review the worktree branch, then `merge-worktree --task-id <id>`.
 
 ---
@@ -247,7 +247,7 @@ python3 ~/.gemini/config/skills/aider-deepseek/scripts/aider_bridge.py turn \
 # Architect mode with reasoner model (editor defaults to deepseek/deepseek-flash)
 python3 ~/.gemini/config/skills/aider-deepseek/scripts/aider_bridge.py turn \
   --task-id "auth_arch" --message "Design and implement verify_token." --files auth.py \
-  --model deepseek/deepseek-reasoner --architect \
+  --model deepseek/deepseek-v4-pro --architect \
   --cwd "/path/to/project"
 ```
 
@@ -294,7 +294,7 @@ python3 ~/.gemini/config/skills/aider-deepseek/scripts/aider_bridge.py dispatch 
 | :---: | :--- | :--- | :--- | :--- |
 | 1 | `PATCH` | Any number of doc/config-only files (`.md/.txt/.rst/.toml/.yaml/.yml/.json/.ini/.cfg`) or patch keywords (typo, lint, bump, version, docstring, comment, readme, format, rename); no `--test-cmd` — takes precedence over file-count/architect keywords unless `--tier architect` is forced | `deepseek-flash` / `off` | off |
 | 2 | `SURGICAL` | 1–5 non-doc files, localized feature/bugfix, or active `--test-cmd` | `deepseek-flash` / `auto` (low) | active |
-| 3 | `ARCHITECT` | >5 non-doc files or complex/AST/concurrency keywords (architect, refactor, ast, visitor, sqlglot, security guard, concurrency, mutex, lock, cross-module, cross-repo, redesign, rewrite, migrate) | `deepseek-reasoner` + `flash` editor / `on` (high) | active |
+| 3 | `ARCHITECT` | >5 non-doc files or complex/AST/concurrency keywords (architect, refactor, ast, visitor, sqlglot, security guard, concurrency, mutex, lock, cross-module, cross-repo, redesign, rewrite, migrate) | `deepseek-v4-pro` + `flash` editor / `on` (high) | active |
 | 4 | `RESEARCH` | No editable files with research intent (research, search, lookup, pep, cve, advisory, spec, what is, how does, documentation) or no `--test-cmd` | DeepSeek `search` API | n/a |
 
 Flags: `--mode {auto,max-delegate,medium,detailed,research}`, `--tier {auto,patch,surgical,architect,research}`, `--model`, `--editor-model`, `--architect`, `--thinking {auto,on,off}`, `--reasoning-effort {low,high,max}`, `--map-tokens`, `--lint-cmd`, `--test-cmd`, `--dry-run`, `--worktree`, `--no-auto-merge`, `-v/--verbose`, `--plan-align`, `--message-file <path>`, `--restore` (resumes prior session on dispatch), `--auto-scope` (auto-run `scope` when `--files` is omitted), `--count`, `--need-content`, `--json` (Tier 4 research).
@@ -339,7 +339,7 @@ python3 ~/.gemini/config/skills/aider-deepseek/scripts/aider_bridge.py dispatch 
 
 | Category | Option / Setting | Subcommands | What It Does | When to Use |
 | :--- | :--- | :--- | :--- | :--- |
-| **Models** | `--model` (`deepseek/deepseek-flash`, `deepseek/deepseek-reasoner`, `deepseek/deepseek-v4-pro`) | `turn`, `dispatch` | Selects primary model (Tier 1/2 default: `flash`; Tier 3 default: `reasoner`). | Use `flash` for fast/cheap edits; `reasoner` or `v4-pro` for deep architecture, concurrency, or AST tasks. |
+| **Models** | `--model` (`deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`) | `turn`, `dispatch` | Selects primary model (Tier 1/2 default: `flash`; Tier 3 default: `v4-pro`). | Use `flash` for fast/cheap edits; `v4-pro` for deep architecture, concurrency, or AST tasks. |
 | **Models** | `--editor-model` | `turn`, `dispatch` | Sets editor model in `--architect` mode (`editor-diff`, thinking disabled). Auto-defaults to `deepseek/deepseek-flash` for `reasoner` and `v4-pro`. | Leave default for cost-optimal two-model editing; override only when a specialized editor model is required. |
 | **Reasoning** | `--thinking {auto,on,off}` | `turn`, `dispatch` | Controls `extra_params.thinking.type` in ephemeral YAML and passes `--thinking-tokens 0` when `off`. `turn` defaults to `off` (cost guard); `dispatch` keeps Tier 2 `auto`/`low` and Tier 3 `on`/`high`. | `off` for typos/docs/config (Tier 1); `auto` for localized code (Tier 2); `on` for complex design/debugging (Tier 3). |
 | **Reasoning** | `--reasoning-effort {low,high,max}` | `turn`, `dispatch` | Sets `extra_params.reasoning_effort` and `--reasoning-effort` CLI flag. | `low` for surgical fixes; `high` for multi-file refactors; `max` for subtle concurrency/security invariants. |
