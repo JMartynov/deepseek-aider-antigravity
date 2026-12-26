@@ -464,3 +464,130 @@ def test_reply_session_preserves_no_questions_and_exits_10_on_re_intercept(monke
     assert exc.value.code == 10
     saved = aider_bridge.json.loads((sd / "state.json").read_text())
     assert saved["no_questions"] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Sibling .env auto-fallback
+# ---------------------------------------------------------------------------
+
+def test_load_project_env_sibling_fallback_prefers_verityredteam_then_sorted(monkeypatch, tmp_path):
+    fake_home = tmp_path / "home"
+    (fake_home / ".config").mkdir(parents=True)
+    (fake_home / ".config" / ".env").write_text("DEEPSEEK_API_KEY=sk-home\n")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    workspace = tmp_path / "workspace"
+    cwd = workspace / "proj"
+    cwd.mkdir(parents=True)
+    (workspace / "verityredteam").mkdir()
+    (workspace / "verityredteam" / ".env").write_text("DEEPSEEK_API_KEY=sk-verity\n")
+    (workspace / "aaa").mkdir()
+    (workspace / "aaa" / ".env").write_text("DEEPSEEK_API_KEY=sk-aaa\n")
+    (workspace / "zzz").mkdir()
+    (workspace / "zzz" / ".env").write_text("DEEPSEEK_API_KEY=sk-zzz\n")
+    (workspace / "notadir.txt").write_text("nope\n")
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    aider_bridge.load_project_env(cwd)
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-verity"
+
+    (workspace / "verityredteam" / ".env").unlink()
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    aider_bridge.load_project_env(cwd)
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-aaa"
+
+    (workspace / "aaa" / ".env").unlink()
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    aider_bridge.load_project_env(cwd)
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-zzz"
+
+    (workspace / "zzz" / ".env").unlink()
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    aider_bridge.load_project_env(cwd)
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-home"
+
+
+# ---------------------------------------------------------------------------
+# 7. Cache-hit telemetry parsing variants
+# ---------------------------------------------------------------------------
+
+def test_parse_cost_and_tokens_handles_cache_read_and_cached_variants():
+    out = "Tokens: 4.5k sent, 3.8k cache read, 110 received.\nCost: $0.01 message, $0.02 session"
+    sent, cw, ch, rcvd, cost_msg, cost_session = aider_bridge.parse_cost_and_tokens(out)
+    assert (sent, cw, ch, rcvd) == ("4.5k", "0", "3.8k", "110")
+    assert (cost_msg, cost_session) == ("0.01", "0.02")
+
+    out2 = "Tokens: 4.5k sent, 3.8k cached, 110 received."
+    sent2, cw2, ch2, rcvd2, _, _ = aider_bridge.parse_cost_and_tokens(out2)
+    assert (sent2, cw2, ch2, rcvd2) == ("4.5k", "0", "3.8k", "110")
+
+    out3 = "Tokens: 5.1k sent, 600 cache creation, 3.5k cache hit, 300 received."
+    sent3, cw3, ch3, rcvd3, _, _ = aider_bridge.parse_cost_and_tokens(out3)
+    assert (sent3, cw3, ch3, rcvd3) == ("5.1k", "600", "3.5k", "300")
+
+    out4 = "Tokens: 2k sent, 200 cache write, 100 received."
+    sent4, cw4, ch4, rcvd4, _, _ = aider_bridge.parse_cost_and_tokens(out4)
+    assert (sent4, cw4, ch4, rcvd4) == ("2k", "200", "0", "100")
+
+
+# ---------------------------------------------------------------------------
+# 8. Tier 3 deepseek-flash >3-file COST-GUARD warning
+# ---------------------------------------------------------------------------
+
+def test_dispatch_architect_deepseek_flash_warns_over_three_files(tmp_path, capsys):
+    files = []
+    for name in ("a.py", "b.py", "c.py", "d.py"):
+        (tmp_path / name).write_text("x = 1\n")
+        files.append(name)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_dispatch(
+            "warn_arch", "refactor architecture across modules", files, tmp_path,
+            model="deepseek/deepseek-flash", tier="architect", dry_run=True,
+        )
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert "[COST-GUARD]" in captured.err
+    assert "Tier 2" in captured.err
+
+
+def test_dispatch_architect_deepseek_flash_no_warning_at_three_files(tmp_path, capsys):
+    files = []
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_text("x = 1\n")
+        files.append(name)
+
+    with pytest.raises(SystemExit) as exc:
+        aider_bridge.run_dispatch(
+            "no_warn_arch", "refactor architecture across modules", files, tmp_path,
+            model="deepseek/deepseek-flash", tier="architect", dry_run=True,
+        )
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert "[COST-GUARD]" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# 9. Non-Python ruff --lint-cmd guard
+# ---------------------------------------------------------------------------
+
+def test_detect_lint_cmd_ruff_guard_for_non_python(capsys):
+    assert aider_bridge.detect_lint_cmd(["README.md"], user_lint_cmd="ruff check") is None
+    assert "ruff" in capsys.readouterr().err.lower()
+
+    assert aider_bridge.detect_lint_cmd(["README.md"], user_lint_cmd="python:ruff check") is None
+    assert "ruff" in capsys.readouterr().err.lower()
+
+    assert aider_bridge.detect_lint_cmd(
+        ["a.py", "data.json"], user_lint_cmd="RUFF check"
+    ) == "RUFF check"
+    err = capsys.readouterr().err
+    assert "data.json" in err
+
+    assert aider_bridge.detect_lint_cmd(["a.py"], user_lint_cmd="ruff check") == "ruff check"
+    assert capsys.readouterr().err == ""
+
+    # Default behavior remains .py-only via py_compile
+    assert aider_bridge.detect_lint_cmd(["README.md"]) is None
+    py_lint = aider_bridge.detect_lint_cmd(["a.py"])
+    assert py_lint and "py_compile" in py_lint

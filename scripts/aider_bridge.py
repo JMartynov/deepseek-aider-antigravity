@@ -639,6 +639,18 @@ def run_dispatch(task_id: str, message: str, files: list[str], cwd: Path,
         f"{resolved['tier_label']} (reason: {reasoning})"
     )
 
+    if (
+        (tier_name == "architect" or resolved.get("architect"))
+        and "deepseek-flash" in str(resolved.get("model") or "").lower()
+        and len(files or []) > 3
+    ):
+        print(
+            f"[COST-GUARD] Tier 3 architect using deepseek-flash with {len(files)} file(s); "
+            "recommend splitting into <=3-file Tier 2 (surgical) batches to avoid large "
+            "DIFF_APPLY_FAILED turns.",
+            file=sys.stderr,
+        )
+
     if dry_run:
         print(f"[DISPATCHER] Mode: {mode}")
         print(f"[DISPATCHER] Tier key: {tier_name}")
@@ -820,6 +832,20 @@ def _project_env_candidates(cwd: Path) -> List[Path]:
         idx = parts.index(".worktrees")
         _add(Path(*parts[:idx]) / ".env")
 
+    parent_dir = cwd_resolved.parent
+    if parent_dir != cwd_resolved and parent_dir.exists():
+        verity_env = parent_dir / "verityredteam" / ".env"
+        if verity_env.parent.is_dir() and verity_env.is_file():
+            _add(verity_env)
+        try:
+            siblings = sorted(parent_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            siblings = []
+        for sib in siblings:
+            if sib == cwd_resolved or sib.name == "verityredteam" or not sib.is_dir():
+                continue
+            _add(sib / ".env")
+
     home = Path.home()
     _add(home / ".config" / "aider-deepseek" / ".env")
     _add(home / ".config" / ".env")
@@ -891,13 +917,36 @@ def parse_cost_and_tokens(output: str):
     """
     from decimal import Decimal, InvalidOperation
 
-    token_matches = re.findall(
-        r"Tokens:\s*([0-9.]+[kKmM]?)\s*sent"
-        r"(?:,\s*([0-9.]+[kKmM]?)\s*cache write)?"
-        r"(?:,\s*([0-9.]+[kKmM]?)\s*cache hit)?"
-        r",\s*([0-9.]+[kKmM]?)\s*received",
-        output,
+    # Accept any combination/order of cache fields between sent and received.
+    # NOTE: If Aider itself omits cache fields from Tokens: lines for DeepSeek,
+    # cache_write and cache_hit simply remain "0".
+    token_re = re.compile(
+        r"Tokens:\s*(?P<sent>[0-9.]+[kKmM]?)\s*sent"
+        r"(?P<middle>(?:,\s*[0-9.]+[kKmM]?\s*"
+        r"(?:cache write|cache creation|cache hit|cache read|cached))*)"
+        r",\s*(?P<rcvd>[0-9.]+[kKmM]?)\s*received",
+        re.IGNORECASE,
     )
+    token_matches = []
+    for m in token_re.finditer(output):
+        sent = m.group("sent")
+        rcvd = m.group("rcvd")
+        middle = m.group("middle") or ""
+        cache_write_val = None
+        cache_hit_val = None
+        for seg in re.finditer(
+            r",\s*([0-9.]+[kKmM]?)\s*"
+            r"(cache write|cache creation|cache hit|cache read|cached)",
+            middle,
+            re.IGNORECASE,
+        ):
+            val = seg.group(1)
+            label = seg.group(2).lower()
+            if label in ("cache write", "cache creation"):
+                cache_write_val = val
+            else:
+                cache_hit_val = val
+        token_matches.append((sent, cache_write_val, cache_hit_val, rcvd))
     cost_matches = re.findall(r"Cost:\s*\$([0-9.]+)\s*message,\s*\$([0-9.]+)\s*session", output)
 
     if not token_matches:
@@ -2022,6 +2071,27 @@ def merge_worktree_task(task_id: str, cwd: Path):
 def detect_lint_cmd(files: list[str], user_lint_cmd: str = None):
     """Resolve the Aider lint command; fall back to py_compile for Python targets."""
     if user_lint_cmd:
+        normalized = str(user_lint_cmd).strip()
+        check_cmd = normalized
+        if check_cmd.lower().startswith("python:"):
+            check_cmd = check_cmd.split(":", 1)[1].strip()
+        if check_cmd.lower().startswith("ruff"):
+            file_list = [str(f) for f in (files or [])]
+            py_files = [f for f in file_list if f.endswith(".py")]
+            non_py = [f for f in file_list if not f.endswith(".py")]
+            if not py_files:
+                print(
+                    "[WARN] --lint-cmd uses ruff but no .py files are targeted; "
+                    "disabling lint to avoid running ruff on non-Python files.",
+                    file=sys.stderr,
+                )
+                return None
+            if non_py:
+                print(
+                    "[WARN] --lint-cmd uses ruff with non-Python files present: "
+                    f"{', '.join(non_py)}",
+                    file=sys.stderr,
+                )
         return user_lint_cmd
     if not any(str(f).endswith(".py") for f in (files or [])):
         return None
