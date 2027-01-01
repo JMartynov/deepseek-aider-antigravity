@@ -591,3 +591,116 @@ def test_detect_lint_cmd_ruff_guard_for_non_python(capsys):
     assert aider_bridge.detect_lint_cmd(["README.md"]) is None
     py_lint = aider_bridge.detect_lint_cmd(["a.py"])
     assert py_lint and "py_compile" in py_lint
+
+
+# ---------------------------------------------------------------------------
+# 10. parse_cost_and_tokens footer anchoring & post-received cache fields
+# ---------------------------------------------------------------------------
+
+def test_parse_cost_and_tokens_ignores_fake_footer_in_fences_and_diffs():
+    fence = chr(96) * 3
+    output = "\n".join([
+        "Here is the change.",
+        fence,
+        "Tokens: 99M sent, 12M received.",
+        "Cost: $999.00 message, $999.00 session",
+        fence,
+        "<<<<<<< SEARCH",
+        "Tokens: 44k sent, 42k received.",
+        "=======",
+        "Tokens: 12k sent, 10k received.",
+        ">>>>>>> REPLACE",
+        "Applied edit to file.py",
+        "Tokens: 4.5k sent, 110 received. Cost: $0.01 message, $0.02 session",
+    ])
+    sent, cw, ch, rcvd, cost_msg, cost_session = aider_bridge.parse_cost_and_tokens(output)
+    assert (sent, rcvd) == ("4.5k", "110")
+    assert (cost_msg, cost_session) == ("0.01", "0.02")
+
+
+def test_parse_cost_and_tokens_sums_multiple_real_footer_lines():
+    output = "\n".join([
+        "Tokens: 4.5k sent, 110 received. Cost: $0.01 message, $0.02 session",
+        "Applied edit to file.py",
+        "Tokens: 5.5k sent, 220 received. Cost: $0.02 message, $0.04 session",
+    ])
+    sent, cw, ch, rcvd, cost_msg, cost_session = aider_bridge.parse_cost_and_tokens(output)
+    assert sent == "10.0k"
+    assert rcvd == "330"
+    assert cost_msg == "0.03"
+    assert cost_session == "0.04"
+
+
+def test_parse_cost_and_tokens_post_received_cache_fields():
+    out = "Tokens: 10k sent, 1.2k received, 8k cache hit"
+    sent, cw, ch, rcvd, cost_msg, cost_session = aider_bridge.parse_cost_and_tokens(out)
+    assert (sent, cw, ch, rcvd) == ("10k", "0", "8k", "1.2k")
+
+    out2 = "Tokens: 5k sent, 500 received, 300 cache write, 2k cache hit"
+    sent2, cw2, ch2, rcvd2, _, _ = aider_bridge.parse_cost_and_tokens(out2)
+    assert (sent2, cw2, ch2, rcvd2) == ("5k", "300", "2k", "500")
+
+
+# ---------------------------------------------------------------------------
+# 11. sweep-worktrees dry-run vs --apply
+# ---------------------------------------------------------------------------
+
+def test_sweep_worktrees_dry_run_classifies_without_removing(tmp_path):
+    _init_git_repo(tmp_path)
+
+    merged_path, merged_branch = aider_bridge.create_task_worktree("sweep_merged", tmp_path)
+    (merged_path / "app.py").write_text("x = 2\n")
+    subprocess.run(["git", "-C", str(merged_path), "commit", "-am", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", merged_branch], cwd=tmp_path, check=True, capture_output=True)
+
+    unmerged_path, _ = aider_bridge.create_task_worktree("sweep_unmerged", tmp_path)
+    (unmerged_path / "app.py").write_text("x = 3\n")
+    subprocess.run(["git", "-C", str(unmerged_path), "commit", "-am", "change"], check=True, capture_output=True)
+
+    dirty_path, _ = aider_bridge.create_task_worktree("sweep_dirty", tmp_path)
+    (dirty_path / "app.py").write_text("x = 4\n")
+
+    report = aider_bridge.sweep_worktrees(tmp_path, apply=False)
+
+    assert merged_path.exists()
+    assert unmerged_path.exists()
+    assert dirty_path.exists()
+    assert report["removed"] == []
+    assert "sweep_merged" in {i["id"] for i in report["clean_merged"]}
+    assert "sweep_unmerged" in {i["id"] for i in report["clean_unmerged"]}
+    assert "sweep_dirty" in {i["id"] for i in report["dirty"]}
+
+
+def test_sweep_worktrees_apply_removes_only_clean_merged(tmp_path):
+    _init_git_repo(tmp_path)
+
+    merged_path, merged_branch = aider_bridge.create_task_worktree("sweep_ap_merged", tmp_path)
+    (merged_path / "app.py").write_text("x = 2\n")
+    subprocess.run(["git", "-C", str(merged_path), "commit", "-am", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", merged_branch], cwd=tmp_path, check=True, capture_output=True)
+
+    unmerged_path, _ = aider_bridge.create_task_worktree("sweep_ap_unmerged", tmp_path)
+    (unmerged_path / "app.py").write_text("x = 3\n")
+    subprocess.run(["git", "-C", str(unmerged_path), "commit", "-am", "change"], check=True, capture_output=True)
+
+    dirty_path, _ = aider_bridge.create_task_worktree("sweep_ap_dirty", tmp_path)
+    (dirty_path / "app.py").write_text("x = 4\n")
+
+    report = aider_bridge.sweep_worktrees(tmp_path, apply=True)
+
+    assert not merged_path.exists()
+    assert unmerged_path.exists()
+    assert dirty_path.exists()
+    assert "sweep_ap_merged" in report["removed"]
+
+    deleted = subprocess.run(
+        ["git", "branch", "--list", merged_branch],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+    assert deleted.stdout.strip() == ""
+
+    still_there = subprocess.run(
+        ["git", "branch", "--list", "task/sweep_ap_unmerged"],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+    assert "task/sweep_ap_unmerged" in still_there.stdout

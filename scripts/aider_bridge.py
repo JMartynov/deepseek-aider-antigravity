@@ -909,6 +909,47 @@ def _format_token_count(val: float) -> str:
     return str(int(round(val)))
 
 
+def _iter_aider_footer_lines(output: str):
+    """Yield stripped candidate Aider footer lines, skipping code fences & diff hunks.
+
+    Lines inside markdown fenced code blocks or inside Aider SEARCH/REPLACE diff
+    blocks (<<<<<<< ... ======= ... >>>>>>>) are excluded so that 'Tokens:' / 'Cost:'
+    text embedded in LLM diffs or code samples is not mistaken for real telemetry.
+    """
+    in_fence = False
+    fence_char = None
+    fence_len = 0
+    in_diff_block = False
+    for raw_line in (output or "").splitlines():
+        stripped = ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            ch = fence_match.group(1)[0]
+            ln = len(fence_match.group(1))
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+                fence_len = ln
+            elif ch == fence_char and ln >= fence_len:
+                in_fence = False
+                fence_char = None
+                fence_len = 0
+            continue
+        if in_fence:
+            continue
+        if stripped.startswith("<<<<<<<"):
+            in_diff_block = True
+            continue
+        if stripped.startswith(">>>>>>>"):
+            in_diff_block = False
+            continue
+        if in_diff_block:
+            continue
+        if stripped.startswith(("@@", "=======", "diff ", "--- ", "+++ ")):
+            continue
+        yield stripped
+
+
 def parse_cost_and_tokens(output: str):
     """Extract token count (including cache writes/hits) and cost from Aider output.
 
@@ -917,37 +958,51 @@ def parse_cost_and_tokens(output: str):
     """
     from decimal import Decimal, InvalidOperation
 
-    # Accept any combination/order of cache fields between sent and received.
-    # NOTE: If Aider itself omits cache fields from Tokens: lines for DeepSeek,
-    # cache_write and cache_hit simply remain "0".
+    # Only genuine Aider footer lines are eligible: line-anchored 'Tokens:'/'Cost:'
+    # lines outside markdown fenced code blocks and SEARCH/REPLACE diff hunks. This
+    # prevents fake 'Tokens:'/'Cost:' text inside LLM diffs or code samples from
+    # being summed into the telemetry. Cache fields are accepted both between
+    # 'sent'..'received' and after 'received'.
     token_re = re.compile(
         r"Tokens:\s*(?P<sent>[0-9.]+[kKmM]?)\s*sent"
-        r"(?P<middle>(?:,\s*[0-9.]+[kKmM]?\s*"
+        r"(?P<between>(?:,\s*[0-9.]+[kKmM]?\s*"
         r"(?:cache write|cache creation|cache hit|cache read|cached))*)"
-        r",\s*(?P<rcvd>[0-9.]+[kKmM]?)\s*received",
+        r",\s*(?P<rcvd>[0-9.]+[kKmM]?)\s*received"
+        r"(?P<after>(?:,\s*[0-9.]+[kKmM]?\s*"
+        r"(?:cache write|cache creation|cache hit|cache read|cached))*)",
         re.IGNORECASE,
     )
+    cache_seg_re = re.compile(
+        r",\s*([0-9.]+[kKmM]?)\s*"
+        r"(cache write|cache creation|cache hit|cache read|cached)",
+        re.IGNORECASE,
+    )
+    cost_re = re.compile(
+        r"Cost:\s*\$([0-9.]+)\s*message,\s*\$([0-9.]+)\s*session"
+    )
+
     token_matches = []
-    for m in token_re.finditer(output):
-        sent = m.group("sent")
-        rcvd = m.group("rcvd")
-        middle = m.group("middle") or ""
-        cache_write_val = None
-        cache_hit_val = None
-        for seg in re.finditer(
-            r",\s*([0-9.]+[kKmM]?)\s*"
-            r"(cache write|cache creation|cache hit|cache read|cached)",
-            middle,
-            re.IGNORECASE,
-        ):
-            val = seg.group(1)
-            label = seg.group(2).lower()
-            if label in ("cache write", "cache creation"):
-                cache_write_val = val
-            else:
-                cache_hit_val = val
-        token_matches.append((sent, cache_write_val, cache_hit_val, rcvd))
-    cost_matches = re.findall(r"Cost:\s*\$([0-9.]+)\s*message,\s*\$([0-9.]+)\s*session", output)
+    cost_matches = []
+    for line in _iter_aider_footer_lines(output):
+        low = line.lower()
+        if not (low.startswith("tokens:") or low.startswith("cost:")):
+            continue
+        for m in token_re.finditer(line):
+            sent = m.group("sent")
+            rcvd = m.group("rcvd")
+            cache_write_val = None
+            cache_hit_val = None
+            combined = (m.group("between") or "") + (m.group("after") or "")
+            for seg in cache_seg_re.finditer(combined):
+                val = seg.group(1)
+                label = seg.group(2).lower()
+                if label in ("cache write", "cache creation"):
+                    cache_write_val = val
+                else:
+                    cache_hit_val = val
+            token_matches.append((sent, cache_write_val, cache_hit_val, rcvd))
+        for cm in cost_re.finditer(line):
+            cost_matches.append((cm.group(1), cm.group(2)))
 
     if not token_matches:
         tokens_sent = tokens_rcvd = "unknown"
@@ -2068,6 +2123,190 @@ def merge_worktree_task(task_id: str, cwd: Path):
     _merge_branch_under_lock(branch_name, cwd)
 
 
+def _run_git_worktree_list(cwd: Path):
+    """Return parsed entries from 'git worktree list --porcelain'."""
+    try:
+        res = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=cwd, capture_output=True, text=True,
+        )
+    except OSError:
+        return []
+    if res.returncode != 0:
+        return []
+    entries = []
+    current = {}
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            current["path"] = line[len("worktree "):].strip()
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch "):].strip()
+            if ref.startswith("refs/heads/"):
+                ref = ref[len("refs/heads/"):]
+            current["branch"] = ref
+        elif line.startswith("detached"):
+            current["branch"] = None
+            current["detached"] = True
+        elif line.startswith("bare"):
+            current["bare"] = True
+        elif line.startswith("locked"):
+            current["locked"] = True
+        elif line.startswith("prunable"):
+            current["prunable"] = True
+    if current:
+        entries.append(current)
+    return entries
+
+
+def sweep_worktrees(cwd: Path, apply: bool = False) -> dict:
+    """Audit and optionally prune stale git worktrees under <cwd>/.worktrees/.
+
+    Each managed worktree (path under <cwd>/.worktrees/) is classified as:
+      - clean_merged   : clean working tree and its HEAD is an ancestor of cwd HEAD
+      - clean_unmerged : clean working tree but its HEAD is not merged
+      - dirty          : contains uncommitted changes or untracked files
+
+    Without apply=True this is a dry-run report. With apply=True ONLY clean & merged
+    worktrees are removed (together with their merged task/* branch), followed by
+    'git worktree prune'. Dirty and unmerged worktrees are always preserved and
+    reported as quarantined.
+    """
+    report = {
+        "clean_merged": [],
+        "clean_unmerged": [],
+        "dirty": [],
+        "removed": [],
+        "quarantined": [],
+    }
+
+    try:
+        cwd_resolved = Path(cwd).resolve()
+    except OSError:
+        cwd_resolved = Path(cwd)
+    worktrees_root = (cwd_resolved / ".worktrees").resolve()
+
+    managed = []
+    for entry in _run_git_worktree_list(cwd):
+        path_str = entry.get("path")
+        if not path_str:
+            continue
+        try:
+            path_resolved = Path(path_str).resolve()
+        except OSError:
+            continue
+        if path_resolved == worktrees_root:
+            continue
+        try:
+            if not path_resolved.is_relative_to(worktrees_root):
+                continue
+        except (ValueError, AttributeError):
+            continue
+        managed.append((path_resolved, entry))
+
+    for path_resolved, entry in managed:
+        task_id = path_resolved.name
+        branch = entry.get("branch")
+        head = entry.get("head")
+
+        status = subprocess.run(
+            ["git", "-C", str(path_resolved), "status", "--porcelain"],
+            capture_output=True, text=True,
+        )
+        if status.returncode != 0:
+            report["dirty"].append({
+                "id": task_id, "path": str(path_resolved), "branch": branch,
+            })
+            continue
+        is_dirty = bool(status.stdout.strip())
+
+        merged = False
+        if not is_dirty and head:
+            anc = subprocess.run(
+                ["git", "-C", str(cwd), "merge-base", "--is-ancestor", head, "HEAD"],
+                capture_output=True, text=True,
+            )
+            merged = anc.returncode == 0
+
+        item = {"id": task_id, "path": str(path_resolved), "branch": branch}
+        if is_dirty:
+            report["dirty"].append(item)
+        elif merged:
+            report["clean_merged"].append(item)
+        else:
+            report["clean_unmerged"].append(item)
+
+    report["quarantined"] = [*report["dirty"], *report["clean_unmerged"]]
+
+    if apply:
+        for item in list(report["clean_merged"]):
+            path = Path(item["path"])
+            rm = subprocess.run(
+                ["git", "worktree", "remove", str(path)],
+                cwd=cwd, capture_output=True, text=True,
+            )
+            if rm.returncode != 0:
+                rm = subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(path)],
+                    cwd=cwd, capture_output=True, text=True,
+                )
+            if rm.returncode != 0:
+                print(
+                    f"[SWEEP] Failed to remove worktree {path}: {rm.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                continue
+            report["removed"].append(item["id"])
+            branch = item.get("branch")
+            if branch and branch.startswith("task/"):
+                br = subprocess.run(
+                    ["git", "branch", "-d", branch],
+                    cwd=cwd, capture_output=True, text=True,
+                )
+                if br.returncode != 0:
+                    br = subprocess.run(
+                        ["git", "branch", "-D", branch],
+                        cwd=cwd, capture_output=True, text=True,
+                    )
+                if br.returncode != 0:
+                    print(
+                        f"[SWEEP] Failed to delete branch {branch}: {br.stderr.strip()}",
+                        file=sys.stderr,
+                    )
+        subprocess.run(
+            ["git", "worktree", "prune"],
+            cwd=cwd, capture_output=True, text=True,
+        )
+
+    print("[SWEEP] Worktree audit" + (" (apply)" if apply else " (dry-run)"))
+    print(f"  Clean & merged   : {len(report['clean_merged'])}")
+    for item in report["clean_merged"]:
+        print(f"    - {item['id']}  ({item.get('branch') or 'detached'})")
+    print(f"  Clean & unmerged : {len(report['clean_unmerged'])}")
+    for item in report["clean_unmerged"]:
+        print(f"    - {item['id']}  ({item.get('branch') or 'detached'})")
+    print(f"  Dirty            : {len(report['dirty'])}")
+    for item in report["dirty"]:
+        print(f"    - {item['id']}  ({item.get('branch') or 'detached'})")
+    if apply:
+        print(f"  Removed          : {len(report['removed'])}")
+        for tid in report["removed"]:
+            print(f"    - {tid}")
+    if report["quarantined"]:
+        print(
+            "[SWEEP] Quarantined (preserved) worktree(s): "
+            + ", ".join(i["id"] for i in report["quarantined"]),
+            file=sys.stderr,
+        )
+    return report
+
+
 def detect_lint_cmd(files: list[str], user_lint_cmd: str = None):
     """Resolve the Aider lint command; fall back to py_compile for Python targets."""
     if user_lint_cmd:
@@ -2976,6 +3215,12 @@ def main():
                               help="Only emit the last N lines of output (preserves exit code)")
     merge_parser.add_argument("--cwd", default=".", help="Project working directory")
 
+    sweep_parser = subparsers.add_parser("sweep-worktrees", help="Audit and optionally prune stale task worktrees")
+    sweep_parser.add_argument("--apply", action="store_true", help="Remove clean & merged worktrees (default: dry-run)")
+    sweep_parser.add_argument("--tail", type=int, default=None,
+                              help="Only emit the last N lines of output (preserves exit code)")
+    sweep_parser.add_argument("--cwd", default=".", help="Project working directory")
+
     inspect_parser = subparsers.add_parser("inspect", help="Show session state + latest outbox question")
     inspect_parser.add_argument("--task-id", required=True)
     inspect_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -3096,6 +3341,8 @@ def _dispatch_cli(args, cwd_path: Path, turn_parser, dispatch_parser):
                       allow_large_context=args.allow_large_context)
     elif args.command == "merge-worktree":
         merge_worktree_task(args.task_id, cwd_path)
+    elif args.command == "sweep-worktrees":
+        sweep_worktrees(cwd_path, apply=args.apply)
     elif args.command == "compact-log":
         log_path = Path(args.log_file)
         if not log_path.exists():
